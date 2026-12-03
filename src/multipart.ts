@@ -1,5 +1,4 @@
 import { randomBytes } from "node:crypto";
-import type { Writable } from "node:stream";
 
 import { SafeError } from "./errors";
 
@@ -8,7 +7,7 @@ export function createMultipartBoundary(): string {
 }
 
 async function waitForDrain(
-  destination: Writable,
+  destination: NodeJS.WritableStream,
   signal: AbortSignal,
 ): Promise<void> {
   await new Promise<void>((resolve, reject) => {
@@ -58,7 +57,7 @@ async function waitForDrain(
 }
 
 export async function writeWithBackpressure(
-  destination: Writable,
+  destination: NodeJS.WritableStream,
   value: Uint8Array | string,
   signal: AbortSignal,
 ): Promise<void> {
@@ -74,14 +73,18 @@ export async function writeWithBackpressure(
 }
 
 export class MultipartWriter {
-  readonly #destination: Writable;
+  readonly #destination: NodeJS.WritableStream;
   readonly #boundary: string;
   readonly #signal: AbortSignal;
   #partCount = 0;
   #evidenceOpen = false;
   #completed = false;
 
-  constructor(destination: Writable, boundary: string, signal: AbortSignal) {
+  constructor(
+    destination: NodeJS.WritableStream,
+    boundary: string,
+    signal: AbortSignal,
+  ) {
     this.#destination = destination;
     this.#boundary = boundary;
     this.#signal = signal;
