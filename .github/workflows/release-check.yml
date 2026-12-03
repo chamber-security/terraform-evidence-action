@@ -28,7 +28,20 @@ jobs:
       - run: npm run format:check
       - run: npm run lint
       - run: npm test
-      - run: npm audit --audit-level=high
+      # Audit what the release ships: the runtime dependencies, and the two
+      # build tools whose output is in dist/ (ncc's loader and source-map
+      # support, TypeScript's transpiled code). CI audits every dev dependency
+      # on each pull request and push to main. An advisory against lint or
+      # format tooling published after that would otherwise leave an immutable
+      # tag unable to become v1 (CHA-892).
+      - run: npm audit --omit=dev --audit-level=high
+      - name: Audit the build tools whose output ships
+        run: |
+          npm audit --json > "$RUNNER_TEMP/audit.json" || true
+          jq -e '(.vulnerabilities | type == "object") and ([.vulnerabilities["@vercel/ncc", "typescript"] | select(. != null) | select(.severity == "high" or .severity == "critical")] | length == 0)' "$RUNNER_TEMP/audit.json" > /dev/null || {
+            echo "::error::npm audit failed, or a high or critical advisory affects @vercel/ncc or TypeScript, whose output is in dist/"
+            exit 1
+          }
       - name: Verify committed bundle
         run: |
           npm run build

@@ -329,11 +329,7 @@ export async function writeCapture(
     captureTimeoutMs:
       request.limits?.captureTimeoutMs ?? LIMITS.captureTimeoutMs,
   };
-  const writer = new MultipartWriter(
-    destination as import("node:stream").Writable,
-    boundary,
-    signal,
-  );
+  const writer = new MultipartWriter(destination, boundary, signal);
   await writer.writeJSONPart("start", request.start, limits.startBytes);
 
   if (!request.selection.captureAllowed) {
