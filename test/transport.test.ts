@@ -470,16 +470,29 @@ void test("reports ambiguity for a capture that refused after sending part of it
   }
 });
 
-async function forwardProxy(): Promise<{
+// Forwards only the endpoint's two routes, to the endpoint itself.
+async function forwardProxy(endpoint: URL): Promise<{
   server: Server;
   url: URL;
   seen: string[];
 }> {
+  const routes = new Map(
+    [`${endpoint.href}/preflight`, endpoint.href].map((route) => [
+      route,
+      new URL(route),
+    ]),
+  );
   const seen: string[] = [];
   const server = createServer((request, response) => {
     seen.push(`${request.method ?? ""} ${request.url ?? ""}`);
+    const destination = routes.get(request.url ?? "");
+    if (destination === undefined) {
+      response.writeHead(403);
+      response.end();
+      return;
+    }
     const upstream = httpRequest(
-      request.url ?? "",
+      destination,
       { method: request.method, headers: request.headers },
       (answer) => {
         response.writeHead(answer.statusCode ?? 502, answer.headers);
@@ -503,7 +516,7 @@ void test("sends through the proxy HTTP_PROXY names, unless NO_PROXY lists the h
     }
   });
   const endpoint = await listen(target);
-  const proxy = await forwardProxy();
+  const proxy = await forwardProxy(endpoint);
   let tokenCalls = 0;
   const submit = (proxyEnv: NodeJS.ProcessEnv) =>
     submitWithFreshOIDC({
