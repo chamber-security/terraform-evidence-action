@@ -13,8 +13,8 @@ there is no Node setup step. It does not install Terraform or OpenTofu.
 ## Plan evidence
 
 Save the binary plan and invoke Chamber immediately afterwards. The Action never
-uploads the binary file; it runs `terraform show -json <plan-file>` (or
-`tofu show -json <plan-file>`) and streams its stdout.
+uploads the binary file; it runs `terraform show -json -- ./<plan-file>` (or
+`tofu show -json -- ./<plan-file>`) and streams its stdout.
 
 ```yaml
 permissions:
@@ -99,6 +99,21 @@ State evidence works the same way after `tofu apply`. OpenTofu's state and plan
 encryption needs nothing from the Action: `tofu show -json` decrypts with the key
 configuration the job already has, and the Action never reads state files.
 
+## Windows runners
+
+On Windows, turn off the wrapper that the setup action installs by default:
+
+```yaml
+- uses: hashicorp/setup-terraform@v4
+  with:
+    terraform_wrapper: false
+```
+
+For OpenTofu, set `tofu_wrapper: false` on `opentofu/setup-opentofu`. The Action
+never starts a shell, so on Windows it looks only for `terraform.exe` or `tofu.exe`
+and never runs a script. The wrapper renames the tool and puts a script in its place,
+so with it on the Action records a failed capture instead of evidence.
+
 ## Directories, workspaces, and `instance`
 
 `working-directory` is repository-relative and defaults to `.`. GitHub expands
@@ -119,10 +134,12 @@ working-directory: terraform
 instance: ${{ matrix.environment }}
 ```
 
-Without an explicit instance, a non-default Terraform workspace becomes the
-instance; the default workspace uses Chamber's implicit default selector. If
-workspace discovery fails, state capture ends safely without guessing. Plan evidence
-may be retained with an unknown target but will not be selected for an instance.
+Without an explicit instance, the Action runs `terraform workspace show` (or
+`tofu workspace show`) before anything else, and a non-default workspace becomes the
+instance; the default workspace uses Chamber's implicit default selector. With an
+explicit instance it doesn't run. If workspace discovery fails, state capture ends
+safely without guessing. Plan evidence may be retained with an unknown target but
+will not be selected for an instance.
 
 Two opaque backends using the same repository directory and default workspace are
 indistinguishable in documented `terraform show -json`. Chamber cannot always warn
@@ -189,32 +206,38 @@ and only evidence Chamber receives after the Source's setting last changed is tr
 
 ## Inputs and outputs
 
-| Input               | Required | Default        | Meaning                                                                                                                                                            |
-| ------------------- | -------- | -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `evidence`          | yes      | —              | `plan` or `state`                                                                                                                                                  |
-| `working-directory` | no       | `.`            | Repository-relative Terraform root                                                                                                                                 |
-| `plan-file`         | plan     | —              | Saved binary plan path relative to the root                                                                                                                        |
-| `instance`          | no       | inferred       | Stable multiple-state discriminator                                                                                                                                |
-| `source-ref`        | no       | automatic      | Active Source ref for rare ambiguity                                                                                                                               |
-| `production`        | state    | —              | Required explicit `true` if any resources are production (including mixed states), or `false` if entirely non-production. No default.                              |
-| `apply-outcome`     | state    | —              | `success`, `failure`, or `cancelled`; `skipped` is rejected                                                                                                        |
-| `tool`              | no       | detected       | `terraform` or `tofu`: the tool that runs the root. Required only when a job installs both                                                                         |
-| `failure-mode`      | no       | `warn`         | `warn` preserves the plan or apply step's outcome; `error` fails this step too                                                                                     |
-| `endpoint`          | no       | production API | `https://api.chambersecurity.io/integrations/github-actions/terraform-evidence`. Override only for tunnel and integration testing; the OIDC audience never changes |
+| Input               | Required | Default        | Meaning                                                                                                                                                                                                                             |
+| ------------------- | -------- | -------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `evidence`          | yes      | —              | `plan` or `state`                                                                                                                                                                                                                   |
+| `working-directory` | no       | `.`            | Repository-relative Terraform root                                                                                                                                                                                                  |
+| `plan-file`         | plan     | —              | Saved binary plan path relative to the root                                                                                                                                                                                         |
+| `instance`          | no       | inferred       | Stable multiple-state discriminator                                                                                                                                                                                                 |
+| `source-ref`        | no       | automatic      | Active Source ref for rare ambiguity                                                                                                                                                                                                |
+| `production`        | state    | —              | Required explicit `true` if any resources are production (including mixed states), or `false` if entirely non-production. No default.                                                                                               |
+| `apply-outcome`     | state    | —              | `success`, `failure`, or `cancelled`; `skipped` is rejected                                                                                                                                                                         |
+| `tool`              | no       | detected       | `terraform` or `tofu`: the tool that runs the root. Required only when a job installs both                                                                                                                                          |
+| `failure-mode`      | no       | `warn`         | `warn` preserves the plan or apply step's outcome; `error` fails this step too                                                                                                                                                      |
+| `endpoint`          | no       | production API | `https://api.chambersecurity.io/integrations/github-actions/terraform-evidence`. Override only for tunnel and integration testing. Only the host may change, the Action warns whenever it does, and the OIDC audience never changes |
 
-Outputs are `status`, `invocation-id`, optional `revision-id`, optional
-`assessment-id`, and `analysis-status`. Chamber diagnostics become safe GitHub
-notice/warning/error annotations. They never contain Terraform values or raw stderr.
+Outputs are `status`, `invocation-id`, optional `revision-id`, optional `scan-id`
+(the estate scan accepted evidence requested), and `analysis-status`.
+`assessment-id` is a deprecated alias of `scan-id`, kept for workflows that read it.
+Chamber diagnostics become safe GitHub notice/warning/error annotations. They never
+contain Terraform values or raw stderr.
 
 ## Minimisation and transport
 
-Before starting Terraform or OpenTofu, the Action sends the bounded `start` metadata to a
-Chamber preflight with a fresh GitHub OIDC token for the exact fixed audience.
+Before running `terraform show` or `tofu show`, the Action sends the bounded `start`
+metadata to a Chamber preflight with a fresh GitHub OIDC token for the exact fixed
+audience. When `instance` is omitted, the workspace discovery above runs first to
+fill in that metadata.
 Chamber validates the immutable repository, live installation, workflow context and
 metadata, then returns a short-lived request-bound grant. The Action marks that grant
 as a runner secret, obtains a second fresh OIDC token, and begins the multipart
 upload. This explicit handshake works through ordinary HTTP proxies and Cloudflare;
-it does not rely on intermediaries relaying HTTP `100 Continue`.
+it does not rely on intermediaries relaying HTTP `100 Continue`. On a runner behind a
+proxy, the Action sends its requests to Chamber through `HTTPS_PROXY` and honours
+`NO_PROXY`, as GitHub's own OIDC token request does.
 
 Only a failed preflight can be retried. Once any upload body byte may have been
 consumed, a disconnect is reported as ambiguous and a new Action execution must
@@ -235,8 +258,9 @@ cryptographic proof of a local command.
 ## Pinning
 
 `@v1` follows compatible v1 releases. Only Chamber's release workflow can create a
-`v1.x.y` tag or move `v1`; it tags only a reviewed commit on `main` that passed CI,
-and `v1` is moved by a separate run once the release's acceptance has passed.
+`v1.x.y` tag or move `v1`; it tags only a commit that reached `main` through a pull
+request and passed CI, and `v1` is moved, and its release marked Latest, by a
+separate run once the release's acceptance has passed.
 Customers with strict supply-chain controls should still pin the full immutable commit
 SHA, and use release notes or Dependabot to update it deliberately:
 

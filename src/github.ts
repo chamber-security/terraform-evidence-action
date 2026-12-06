@@ -81,9 +81,18 @@ export function requireSHA(value: string | undefined, name: string): string {
   return sha;
 }
 
+// Only these events' runs belong to one pull request, so only their evidence
+// names it. A pull_request_review run's payload also carries a pull request,
+// but its token can't prove one, and Chamber refuses evidence that claims it.
+const PULL_REQUEST_EVENTS = new Set(["pull_request", "pull_request_target"]);
+
 export async function readPullRequestContext(
   eventPath: string | undefined,
+  eventName: string | undefined,
 ): Promise<PullRequestContext> {
+  if (eventName === undefined || !PULL_REQUEST_EVENTS.has(eventName)) {
+    return {};
+  }
   if (eventPath === undefined || eventPath === "") return {};
   let eventStat;
   try {

@@ -34,6 +34,8 @@ function optionalText(
   return normalized;
 }
 
+const ENDPOINT_PATH = new URL(DEFAULT_ENDPOINT).pathname;
+
 function parseEndpoint(raw: string): URL {
   let endpoint: URL;
   try {
@@ -48,13 +50,27 @@ function parseEndpoint(raw: string): URL {
     endpoint.protocol !== "https:" ||
     endpoint.username !== "" ||
     endpoint.password !== "" ||
-    endpoint.hash !== ""
+    endpoint.hash !== "" ||
+    endpoint.search !== "" ||
+    // An empty query or fragment ("?" or "#" alone) leaves search and hash
+    // empty but stays in the URL.
+    endpoint.href.includes("?") ||
+    endpoint.href.includes("#")
   ) {
     throw new SafeError(
       "invalid_endpoint",
-      "The endpoint input must be an HTTPS URL without credentials or a fragment.",
+      "The endpoint input must be an HTTPS URL without credentials, a query or a fragment.",
     );
   }
+  // An override may change only the host: the path is Chamber's route, with
+  // at most one trailing slash.
+  if (endpoint.pathname.replace(/\/$/u, "") !== ENDPOINT_PATH) {
+    throw new SafeError(
+      "invalid_endpoint",
+      `The endpoint input must end in ${ENDPOINT_PATH}.`,
+    );
+  }
+  endpoint.pathname = ENDPOINT_PATH;
   return endpoint;
 }
 
@@ -153,7 +169,9 @@ export function readInputs(getInput: InputReader): ActionInputs {
     );
   }
 
-  const workingDirectory = getInput("working-directory").trim() || ".";
+  const workingDirectory =
+    optionalText(getInput("working-directory"), "working-directory", 1024) ??
+    ".";
   const endpoint = parseEndpoint(getInput("endpoint").trim());
 
   return {

@@ -8,8 +8,9 @@ name: Promote release
 # has the steps.
 #
 # create-release tags a commit on main that passed CI on a push to main, after
-# checking its version and that dist/ rebuilds clean, and publishes a release.
-# move-major points v1 at an existing release once its acceptance has passed.
+# checking its version, auditing what it ships and checking that dist/ rebuilds
+# clean, and publishes a release that isn't marked Latest. move-major points v1
+# at an existing release once its acceptance has passed, and marks it Latest.
 
 on:
   workflow_dispatch:
@@ -114,9 +115,25 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24
+      # The build runs only tsc and ncc, so no dependency's install script
+      # needs to run.
+      - run: npm ci --ignore-scripts
+      # The same audit as Release check, before the tag exists: a v1.x.y tag
+      # is immutable, so an advisory Release check would only find afterwards
+      # leaves a release that can never become v1 (CHA-1005). move-major skips
+      # it, so v1 can always roll back to an earlier release.
+      - if: inputs.operation == 'create-release'
+        run: npm audit --omit=dev --audit-level=high
+      - name: Audit the build tools whose output ships
+        if: inputs.operation == 'create-release'
+        run: |
+          npm audit --json > "$RUNNER_TEMP/audit.json" || true
+          jq -e '(.vulnerabilities | type == "object") and ([.vulnerabilities["@vercel/ncc", "typescript"] | select(. != null) | select(.severity == "high" or .severity == "critical")] | length == 0)' "$RUNNER_TEMP/audit.json" > /dev/null || {
+            echo "::error::npm audit failed, or a high or critical advisory affects @vercel/ncc or TypeScript, whose output is in dist/"
+            exit 1
+          }
       - name: Require dist/ to rebuild clean
         run: |
-          npm ci
           npm run build
           git diff --exit-code -- dist
           test -z "$(git status --porcelain -- dist)"
@@ -150,13 +167,15 @@ jobs:
             gh api -X POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$TAG" -f sha="$COMMIT" --silent
           fi
           gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 && exit 0
-          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
+          # Not Latest until move-major: the release's acceptance hasn't run.
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --latest=false \
             --title "Chamber Terraform evidence Action $TAG" \
             --notes "Release of commit $COMMIT. To pin it, use \`chamber-security/terraform-evidence-action@$COMMIT\`. \`v1\` moves here only after the release acceptance passes."
-      - name: Move v1
+      - name: Move v1 and mark its release Latest
         if: inputs.operation == 'move-major'
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
+          TAG: ${{ needs.verify.outputs.tag }}
           COMMIT: ${{ needs.verify.outputs.commit }}
         run: |
           set -euo pipefail
@@ -165,3 +184,5 @@ jobs:
           else
             gh api -X POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref=refs/tags/v1 -f sha="$COMMIT" --silent
           fi
+          # Latest follows v1, a rollback included.
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --latest

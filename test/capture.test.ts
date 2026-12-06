@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { Readable } from "node:stream";
+import { setTimeout as delay } from "node:timers/promises";
 import { gunzipSync } from "node:zlib";
 import test from "node:test";
 
@@ -9,10 +10,10 @@ import {
   writeCapture,
   type WorkspaceSelection,
 } from "../src/capture";
-import type { CommandRunner, ShowProcess } from "../src/command";
+import type { CommandRunner } from "../src/command";
 import { SafeError } from "../src/errors";
 import type { StartV1 } from "../src/types";
-import { MemoryDestination, showProcess } from "./helpers";
+import { MemoryDestination, liveShowProcess, showProcess } from "./helpers";
 
 const start: StartV1 = {
   schema_version: 1,
@@ -99,7 +100,7 @@ void test("streams ordered start, gzip evidence, and succeeded completion", asyn
       planFile: "saved.tfplan",
       selection: selected,
       spawnShow: (args, cwd) => {
-        assert.deepEqual(args, ["show", "-json", "saved.tfplan"]);
+        assert.deepEqual(args, ["show", "-json", "--", "./saved.tfplan"]);
         assert.equal(cwd, "/workspace/terraform/prod");
         return showProcess(['{"format_version":"1.2"}']);
       },
@@ -246,15 +247,7 @@ void test("writes failed completion without evidence for unknown state selector"
 
 void test("enforces the evidence bound and completes safely", async () => {
   const destination = new MemoryDestination();
-  let killed = false;
-  const process: ShowProcess = {
-    stdout: Readable.from([Buffer.alloc(32, "x")]),
-    stderr: Readable.from([]),
-    completion: Promise.resolve({ exitCode: 143, signal: "SIGTERM" }),
-    kill: () => {
-      killed = true;
-    },
-  };
+  const tool = liveShowProcess([Buffer.alloc(32, "x")]);
   const result = await writeCapture(
     destination,
     "limit-boundary",
@@ -265,23 +258,23 @@ void test("enforces the evidence bound and completes safely", async () => {
       workingDirectoryAbsolute: "/workspace/terraform/prod",
       planFile: "saved.tfplan",
       selection: selected,
-      spawnShow: () => process,
+      spawnShow: () => tool,
       now: () => new Date("2026-08-12T10:11:12Z"),
       limits: { evidenceBytes: 16 },
     },
   );
   destination.end();
-  assert.equal(killed, true);
+  assert.deepEqual(tool.signals, ["SIGTERM"]);
   assert.equal(result.diagnosticCode, "evidence_size_limit_exceeded");
-  assert.equal(
-    bodyParts(destination.body(), "limit-boundary").completion.capture_status,
-    "failed",
-  );
+  const parts = bodyParts(destination.body(), "limit-boundary");
+  assert.equal(parts.completion.capture_status, "failed");
+  // Chamber records a failed capture only from a complete gzip stream.
+  assert.equal(gunzipSync(parts.evidence ?? Buffer.alloc(0)).length, 0);
 });
 
-void test("enforces the compressed evidence bound and completes safely", async () => {
+void test("stops at the compressed evidence bound and still sends a complete gzip stream", async () => {
   const destination = new MemoryDestination();
-  let killed = false;
+  const tool = liveShowProcess([randomBytes(4096)], { end: true });
   const result = await writeCapture(
     destination,
     "compressed-limit-boundary",
@@ -292,27 +285,203 @@ void test("enforces the compressed evidence bound and completes safely", async (
       workingDirectoryAbsolute: "/workspace/terraform/prod",
       planFile: "saved.tfplan",
       selection: selected,
-      spawnShow: () => ({
-        ...showProcess([randomBytes(4096)]),
-        kill: () => {
-          killed = true;
-        },
-      }),
+      spawnShow: () => tool,
       now: () => new Date("2026-08-12T10:11:12Z"),
-      limits: { compressedEvidenceBytes: 16 },
+      limits: { compressedEvidenceBytes: 64 },
     },
   );
   destination.end();
-  assert.equal(killed, true);
   assert.equal(
     result.diagnosticCode,
     "compressed_evidence_size_limit_exceeded",
   );
+  const parts = bodyParts(destination.body(), "compressed-limit-boundary");
+  assert.equal(parts.completion.capture_status, "failed");
   assert.equal(
-    bodyParts(destination.body(), "compressed-limit-boundary").completion
-      .capture_status,
-    "failed",
+    parts.completion.capture_diagnostic_code,
+    "compressed_evidence_size_limit_exceeded",
   );
+  const evidence = parts.evidence ?? Buffer.alloc(0);
+  assert.ok(evidence.length <= 64, `${String(evidence.length)} bytes sent`);
+  assert.equal(result.compressedBytes, evidence.length);
+  // A truncated stream would throw here, as it fails Chamber's gzip reader.
+  assert.equal(gunzipSync(evidence).length, 0);
+});
+
+void test("stops mid-stream at the compressed bound, closing the gzip stream after the last batch sent", async () => {
+  const destination = new MemoryDestination();
+  const first = randomBytes(300 * 1024);
+  const tool = liveShowProcess([first, randomBytes(300 * 1024)], {
+    delayMs: 5,
+  });
+  const result = await writeCapture(
+    destination,
+    "mid-stream-limit-boundary",
+    new AbortController().signal,
+    {
+      start,
+      evidenceKind: "plan",
+      workingDirectoryAbsolute: "/workspace/terraform/prod",
+      planFile: "saved.tfplan",
+      selection: selected,
+      spawnShow: () => tool,
+      now: () => new Date("2026-08-12T10:11:12Z"),
+      limits: { compressedEvidenceBytes: 400 * 1024 },
+    },
+  );
+  destination.end();
+  assert.deepEqual(tool.signals, ["SIGTERM"]);
+  assert.equal(
+    result.diagnosticCode,
+    "compressed_evidence_size_limit_exceeded",
+  );
+  const evidence =
+    bodyParts(destination.body(), "mid-stream-limit-boundary").evidence ??
+    Buffer.alloc(0);
+  assert.ok(evidence.length <= 400 * 1024);
+  assert.deepEqual(gunzipSync(evidence), first);
+});
+
+void test("compresses output larger than one batch into one gzip stream", async () => {
+  const destination = new MemoryDestination();
+  const document = Buffer.from(
+    JSON.stringify({
+      format_version: "1.2",
+      values: Array.from({ length: 40000 }, (_, index) => ({
+        address: `aws_s3_bucket.bucket_${String(index)}`,
+        index,
+      })),
+    }),
+  );
+  assert.ok(document.length > 1024 * 1024);
+  const chunks: Buffer[] = [];
+  for (let offset = 0; offset < document.length; offset += 64 * 1024) {
+    chunks.push(document.subarray(offset, offset + 64 * 1024));
+  }
+  const result = await writeCapture(
+    destination,
+    "batches-boundary",
+    new AbortController().signal,
+    {
+      start,
+      evidenceKind: "plan",
+      workingDirectoryAbsolute: "/workspace/terraform/prod",
+      planFile: "saved.tfplan",
+      selection: selected,
+      spawnShow: () => showProcess(chunks),
+      now: () => new Date("2026-08-12T10:11:12Z"),
+    },
+  );
+  destination.end();
+  assert.equal(result.captureStatus, "succeeded");
+  assert.equal(result.uncompressedBytes, document.length);
+  const evidence =
+    bodyParts(destination.body(), "batches-boundary").evidence ??
+    Buffer.alloc(0);
+  assert.equal(result.compressedBytes, evidence.length);
+  assert.ok(evidence.length < document.length / 4);
+  assert.deepEqual(gunzipSync(evidence), document);
+});
+
+void test("reads a plan file named like a flag or a view option as a file", async () => {
+  // Terraform drops -no-color and -compact-warnings from anywhere in its
+  // arguments, "--" included, so only ./ keeps them file names.
+  for (const planFile of ["-help", "-no-color", "-compact-warnings"]) {
+    const destination = new MemoryDestination();
+    let shownArgs: readonly string[] = [];
+    await writeCapture(
+      destination,
+      "flag-boundary",
+      new AbortController().signal,
+      {
+        start,
+        evidenceKind: "plan",
+        workingDirectoryAbsolute: "/workspace/terraform/prod",
+        planFile,
+        selection: selected,
+        spawnShow: (args) => {
+          shownArgs = args;
+          return showProcess(['{"format_version":"1.2"}']);
+        },
+        now: () => new Date("2026-08-12T10:11:12Z"),
+      },
+    );
+    destination.end();
+    assert.deepEqual(shownArgs, ["show", "-json", "--", `./${planFile}`]);
+  }
+});
+
+void test("stops the tool and reports a cancelled transport when the connection closes mid-stream", async () => {
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown): void => {
+    unhandled.push(reason);
+  };
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    const destination = new MemoryDestination();
+    destination.on("data", () => {
+      if (destination.body().length > 1024) destination.destroy();
+    });
+    const tool = liveShowProcess(
+      [randomBytes(300 * 1024), randomBytes(300 * 1024)],
+      { delayMs: 50 },
+    );
+    await assert.rejects(
+      writeCapture(
+        destination,
+        "closed-boundary",
+        new AbortController().signal,
+        {
+          start,
+          evidenceKind: "plan",
+          workingDirectoryAbsolute: "/workspace/terraform/prod",
+          planFile: "saved.tfplan",
+          selection: selected,
+          spawnShow: () => tool,
+          now: () => new Date("2026-08-12T10:11:12Z"),
+        },
+      ),
+      (error: unknown) =>
+        error instanceof SafeError && error.code === "transport_aborted",
+    );
+    assert.deepEqual(tool.signals, ["SIGTERM"]);
+    // Let the tool's remaining output and any stray promise settle.
+    await delay(150);
+    assert.deepEqual(unhandled, []);
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+  }
+});
+
+void test("still escalates to SIGKILL after the capture gives up on a tool that ignores SIGTERM", async () => {
+  const destination = new MemoryDestination();
+  destination.on("data", () => {
+    if (destination.body().length > 1024) destination.destroy();
+  });
+  const tool = liveShowProcess([randomBytes(300 * 1024)], {
+    ignore: ["SIGTERM"],
+  });
+  await assert.rejects(
+    writeCapture(
+      destination,
+      "escalation-boundary",
+      new AbortController().signal,
+      {
+        start,
+        evidenceKind: "plan",
+        workingDirectoryAbsolute: "/workspace/terraform/prod",
+        planFile: "saved.tfplan",
+        selection: selected,
+        spawnShow: () => tool,
+        now: () => new Date("2026-08-12T10:11:12Z"),
+      },
+    ),
+    (error: unknown) =>
+      error instanceof SafeError && error.code === "transport_aborted",
+  );
+  assert.deepEqual(tool.signals, ["SIGTERM"]);
+  await delay(1200);
+  assert.deepEqual(tool.signals, ["SIGTERM", "SIGKILL"]);
 });
 
 void test("times out and kills Terraform show before failed completion", async () => {
@@ -364,21 +533,10 @@ void test("times out and kills Terraform show before failed completion", async (
 void test("kills capture and preserves transport ambiguity on disconnect", async () => {
   const destination = new MemoryDestination();
   const controller = new AbortController();
-  let killed = false;
-  const process: ShowProcess = {
-    stdout: Readable.from(
-      (async function* () {
-        yield Buffer.alloc(1024, "x");
-        controller.abort();
-        await Promise.resolve();
-      })(),
-    ),
-    stderr: Readable.from([]),
-    completion: Promise.resolve({ exitCode: 143, signal: "SIGTERM" }),
-    kill: () => {
-      killed = true;
-    },
-  };
+  const tool = liveShowProcess([Buffer.alloc(1024, "x")]);
+  setTimeout(() => {
+    controller.abort();
+  }, 20);
   await assert.rejects(
     writeCapture(destination, "abort-boundary", controller.signal, {
       start,
@@ -386,33 +544,37 @@ void test("kills capture and preserves transport ambiguity on disconnect", async
       workingDirectoryAbsolute: "/workspace/terraform/prod",
       planFile: "saved.tfplan",
       selection: selected,
-      spawnShow: () => process,
+      spawnShow: () => tool,
       now: () => new Date("2026-08-12T10:11:12Z"),
     }),
     (error: unknown) =>
-      error instanceof Error &&
-      ("code" in error ? error.code === "transport_aborted" : false),
+      error instanceof SafeError && error.code === "transport_aborted",
   );
-  assert.equal(killed, true);
+  assert.deepEqual(tool.signals, ["SIGTERM"]);
   destination.end();
   const serialized = destination.body().toString("latin1");
   assert.equal(serialized.includes('name="completion"'), false);
 });
 
+const terraform = { tool: "terraform", path: "/usr/bin/terraform" } as const;
+
 void test("workspace discovery encodes only protocol-visible selector forms", async () => {
   const runner =
     (stdout: string, exitCode = 0): CommandRunner =>
-    async () => ({ exitCode, stdout, stderrBytes: 0, stderrTruncated: false });
+    async (executable, args, options) => {
+      assert.equal(executable, "/usr/bin/terraform");
+      assert.deepEqual(args, ["workspace", "show"]);
+      assert.equal(options.name, "terraform");
+      return { exitCode, stdout, stderrBytes: 0, stderrTruncated: false };
+    };
   assert.deepEqual(
-    await discoverWorkspace(runner("prod"), "/cwd", "plan", "prod"),
-    {
-      instance: "prod",
-      selector: "prod",
-      captureAllowed: true,
-    },
-  );
-  assert.deepEqual(
-    await discoverWorkspace(runner("prod"), "/cwd", "plan", undefined),
+    await discoverWorkspace(
+      runner("prod"),
+      "/cwd",
+      "plan",
+      undefined,
+      terraform,
+    ),
     {
       instance: "prod",
       terraformWorkspace: "prod",
@@ -421,7 +583,13 @@ void test("workspace discovery encodes only protocol-visible selector forms", as
     },
   );
   assert.deepEqual(
-    await discoverWorkspace(runner("default"), "/cwd", "state", undefined),
+    await discoverWorkspace(
+      runner("default"),
+      "/cwd",
+      "state",
+      undefined,
+      terraform,
+    ),
     {
       terraformWorkspace: "default",
       selector: "default",
@@ -429,7 +597,13 @@ void test("workspace discovery encodes only protocol-visible selector forms", as
     },
   );
   assert.deepEqual(
-    await discoverWorkspace(runner("", 1), "/cwd", "state", undefined),
+    await discoverWorkspace(
+      runner("", 1),
+      "/cwd",
+      "state",
+      undefined,
+      terraform,
+    ),
     {
       selector: "",
       captureAllowed: false,
@@ -438,36 +612,14 @@ void test("workspace discovery encodes only protocol-visible selector forms", as
   );
 });
 
-void test("explicit selector still captures after workspace diagnostic", async () => {
-  const destination = new MemoryDestination();
-  const result = await writeCapture(
-    destination,
-    "workspace-diagnostic-boundary",
-    new AbortController().signal,
-    {
-      start: startWithSelectorShape("explicit"),
-      evidenceKind: "plan",
-      workingDirectoryAbsolute: "/workspace/terraform/prod",
-      planFile: "saved.tfplan",
-      selection: {
-        instance: "prod",
-        selector: "prod",
-        captureAllowed: true,
-        diagnosticCode: "workspace_discovery_failed",
-      },
-      spawnShow: () => showProcess(['{"format_version":"1.2"}']),
-      now: () => new Date("2026-08-12T10:11:12Z"),
-    },
+void test("an explicit instance needs no workspace discovery", async () => {
+  const runner: CommandRunner = () => {
+    throw new Error("workspace show must not run");
+  };
+  assert.deepEqual(
+    await discoverWorkspace(runner, "/cwd", "plan", "prod", terraform),
+    { instance: "prod", selector: "prod", captureAllowed: true },
   );
-  destination.end();
-  assert.equal(result.captureStatus, "succeeded");
-  const completion = bodyParts(
-    destination.body(),
-    "workspace-diagnostic-boundary",
-  ).completion;
-  assert.equal(completion.capture_status, "succeeded");
-  assert.equal(completion.capture_diagnostic_code, undefined);
-  assert.equal(result.diagnosticCode, "workspace_discovery_failed");
 });
 
 void test("unknown plan target still captures with a safe diagnostic", async () => {
@@ -502,15 +654,61 @@ void test("unknown plan target still captures with a safe diagnostic", async () 
 
 void test("reports an OpenTofu that can't start in Chamber's code", async () => {
   const runner: CommandRunner = async (executable) => {
-    assert.equal(executable, "tofu");
+    assert.equal(executable, "/opt/bin/tofu");
     throw new SafeError("tofu_unavailable", "unavailable");
   };
   assert.deepEqual(
-    await discoverWorkspace(runner, "/cwd", "plan", undefined, "tofu"),
+    await discoverWorkspace(runner, "/cwd", "plan", undefined, {
+      tool: "tofu",
+      path: "/opt/bin/tofu",
+    }),
     {
       selector: "",
       captureAllowed: true,
       diagnosticCode: "terraform_unavailable",
     },
+  );
+});
+
+void test("reports a tool that isn't installed without starting anything", async () => {
+  const runner: CommandRunner = () => {
+    throw new Error("nothing may be started by name");
+  };
+  assert.deepEqual(
+    await discoverWorkspace(runner, "/cwd", "state", undefined, {
+      tool: "terraform",
+    }),
+    {
+      selector: "",
+      captureAllowed: false,
+      diagnosticCode: "terraform_unavailable",
+    },
+  );
+});
+
+void test("reports a tool that can't be started in the failed completion", async () => {
+  const destination = new MemoryDestination();
+  const result = await writeCapture(
+    destination,
+    "unavailable-boundary",
+    new AbortController().signal,
+    {
+      start,
+      evidenceKind: "plan",
+      workingDirectoryAbsolute: "/workspace/terraform/prod",
+      planFile: "saved.tfplan",
+      selection: selected,
+      spawnShow: () => {
+        throw new SafeError("terraform_unavailable", "unavailable");
+      },
+      now: () => new Date("2026-08-12T10:11:12Z"),
+    },
+  );
+  destination.end();
+  assert.equal(result.diagnosticCode, "terraform_unavailable");
+  assert.equal(
+    bodyParts(destination.body(), "unavailable-boundary").completion
+      .capture_diagnostic_code,
+    "terraform_unavailable",
   );
 });

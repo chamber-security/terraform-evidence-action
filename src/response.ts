@@ -198,7 +198,9 @@ export function parseReceipt(response: HTTPResponse): ReceiptEnvelope {
     );
   }
   const revisionID = optionalUUID(data.revision_id);
-  const assessmentID = optionalUUID(data.assessment_id);
+  // Chamber names the estate scan a state's evidence started scan_id; no
+  // released Chamber sent assessment_id, but it's read if present.
+  const scanID = optionalUUID(data.scan_id) ?? optionalUUID(data.assessment_id);
   const receipt: Receipt = {
     invocation_id: invocationID,
     evidence_kind: evidenceKind,
@@ -206,7 +208,7 @@ export function parseReceipt(response: HTTPResponse): ReceiptEnvelope {
     analysis_status: analysisStatus,
     diagnostics: parseDiagnostics(data.diagnostics),
     ...(revisionID === undefined ? {} : { revision_id: revisionID }),
-    ...(assessmentID === undefined ? {} : { assessment_id: assessmentID }),
+    ...(scanID === undefined ? {} : { scan_id: scanID }),
   };
   return { data: receipt };
 }

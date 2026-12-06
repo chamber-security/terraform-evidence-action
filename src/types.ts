@@ -58,7 +58,7 @@ export interface Receipt {
   evidence_kind: EvidenceKind;
   status: string;
   revision_id?: string;
-  assessment_id?: string;
+  scan_id?: string;
   analysis_status: string;
   diagnostics: Diagnostic[];
 }

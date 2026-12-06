@@ -26,6 +26,53 @@ export function showProcess(
   };
 }
 
+// A tool that keeps running, as a real one does, until its output ends or
+// it's signalled: its completion settles only then. kill records each signal,
+// and the process ignores those listed in ignore.
+export function liveShowProcess(
+  chunks: readonly Buffer[],
+  options: {
+    ignore?: readonly NodeJS.Signals[];
+    end?: boolean;
+    delayMs?: number;
+  } = {},
+): ShowProcess & { signals: NodeJS.Signals[] } {
+  const signals: NodeJS.Signals[] = [];
+  let finish: ((signal: NodeJS.Signals | null) => void) | undefined;
+  const completion = new Promise<{
+    exitCode: number;
+    signal: NodeJS.Signals | null;
+  }>((resolve) => {
+    finish = (signal) => {
+      resolve({ exitCode: signal === null ? 0 : 128, signal });
+    };
+  });
+  const stdout = new Readable({ read() {} });
+  void (async () => {
+    for (const chunk of chunks) {
+      if (stdout.destroyed || stdout.readableEnded) return;
+      stdout.push(chunk);
+      await new Promise((resolve) => setTimeout(resolve, options.delayMs ?? 0));
+    }
+    if (options.end === true && !stdout.destroyed) {
+      stdout.push(null);
+      finish?.(null);
+    }
+  })();
+  return {
+    stdout,
+    stderr: Readable.from([]),
+    completion,
+    signals,
+    kill: (signal = "SIGTERM") => {
+      signals.push(signal);
+      if (options.ignore?.includes(signal) === true) return;
+      if (!stdout.destroyed) stdout.push(null);
+      finish?.(signal);
+    },
+  };
+}
+
 export class MemoryDestination extends PassThrough {
   readonly chunks: Buffer[] = [];
 

@@ -47,6 +47,9 @@ export interface SubmitRequest<TCapture> {
   sleep?: (milliseconds: number) => Promise<void>;
   signal?: AbortSignal;
   limits?: Partial<TransportLimits>;
+  // The environment whose HTTPS_PROXY and NO_PROXY (or their lowercase
+  // forms) route requests; no proxy when omitted.
+  proxyEnv?: NodeJS.ProcessEnv;
 }
 
 export interface Submission<TCapture> {
@@ -77,10 +80,34 @@ class AttemptNetworkError extends Error {
   }
 }
 
-function requestForURL(url: URL, options: RequestOptions): ClientRequest {
-  return url.protocol === "http:"
-    ? http.request(url, options)
-    : https.request(url, options);
+// Node's agent reads HTTPS_PROXY for an https: URL and HTTP_PROXY for an
+// http: one (the latter only in tests: the endpoint input must be HTTPS).
+function usesProxy(url: URL, env: NodeJS.ProcessEnv | undefined): boolean {
+  if (env === undefined) return false;
+  const name = url.protocol === "http:" ? "HTTP_PROXY" : "HTTPS_PROXY";
+  return (env[name] ?? "") !== "" || (env[name.toLowerCase()] ?? "") !== "";
+}
+
+// A self-hosted runner behind a proxy names it in HTTPS_PROXY, as
+// @actions/core's OIDC token request already honours. Node's agent tunnels
+// HTTPS through it with CONNECT, so TLS still ends at Chamber, and skips the
+// hosts NO_PROXY names.
+function requestForURL(
+  url: URL,
+  options: RequestOptions,
+  proxyEnv: NodeJS.ProcessEnv | undefined,
+): ClientRequest {
+  const proxied = usesProxy(url, proxyEnv);
+  if (url.protocol === "http:") {
+    return http.request(url, {
+      ...options,
+      ...(proxied ? { agent: new http.Agent({ proxyEnv }) } : {}),
+    });
+  }
+  return https.request(url, {
+    ...options,
+    ...(proxied ? { agent: new https.Agent({ proxyEnv }) } : {}),
+  });
 }
 
 async function readBoundedResponse(
@@ -123,6 +150,7 @@ function preflightRequest(
   start: StartV1,
   limits: TransportLimits,
   callerSignal: AbortSignal | undefined,
+  proxyEnv: NodeJS.ProcessEnv | undefined,
 ): Promise<HTTPResponse> {
   const body = Buffer.from(JSON.stringify(start), "utf8");
   if (body.length > LIMITS.startBytes) {
@@ -135,17 +163,21 @@ function preflightRequest(
   }
   return new Promise<HTTPResponse>((resolve, reject) => {
     let settled = false;
-    const request = requestForURL(preflightURL(endpoint), {
-      method: "POST",
-      headers: {
-        authorization: `Bearer ${token}`,
-        accept: "application/json",
-        "content-type": "application/json",
-        "content-length": String(body.length),
-        "idempotency-key": idempotencyKey,
-        "user-agent": `chamber-terraform-evidence-action/${ACTION_VERSION}`,
+    const request = requestForURL(
+      preflightURL(endpoint),
+      {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${token}`,
+          accept: "application/json",
+          "content-type": "application/json",
+          "content-length": String(body.length),
+          "idempotency-key": idempotencyKey,
+          "user-agent": `chamber-terraform-evidence-action/${ACTION_VERSION}`,
+        },
       },
-    });
+      proxyEnv,
+    );
     const timeout = setTimeout(() => {
       request.destroy();
       settleReject(new AttemptNetworkError(false));
@@ -177,12 +209,19 @@ function preflightRequest(
       return;
     }
     request.once("response", (response) => {
+      // A connection reset while the body arrives is as retryable as one
+      // before it: no evidence has been sent.
       void readBoundedResponse(response, limits.responseBytes).then(
         settleResolve,
-        settleReject,
+        (error: unknown) => {
+          settleReject(
+            error instanceof SafeError ? error : new AttemptNetworkError(false),
+          );
+        },
       );
     });
-    request.once("error", () => {
+    // A destroyed request can emit more than one error; every one is handled.
+    request.on("error", () => {
       settleReject(new AttemptNetworkError(false));
     });
     request.end(body);
@@ -246,6 +285,7 @@ function uploadRequest<TCapture>(
   writeBody: SubmitRequest<TCapture>["writeBody"],
   limits: TransportLimits,
   callerSignal: AbortSignal | undefined,
+  proxyEnv: NodeJS.ProcessEnv | undefined,
 ): Promise<AttemptResult<TCapture>> {
   const boundary = createMultipartBoundary();
   return new Promise<AttemptResult<TCapture>>((resolve, reject) => {
@@ -256,18 +296,23 @@ function uploadRequest<TCapture>(
     let capture: TCapture | undefined;
     const captureAbort = new AbortController();
 
-    const request = requestForURL(endpoint, {
-      method: "POST",
-      headers: {
-        authorization: `Bearer ${token}`,
-        accept: "application/json",
-        "content-type": `multipart/form-data; boundary=${boundary}`,
-        "idempotency-key": idempotencyKey,
-        "user-agent": `chamber-terraform-evidence-action/${ACTION_VERSION}`,
-        "x-chamber-evidence-grant": preflight.grant,
-        "x-chamber-start-digest": preflight.startDigest,
+    const request = requestForURL(
+      endpoint,
+      {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${token}`,
+          accept: "application/json",
+          "content-type": `multipart/form-data; boundary=${boundary}`,
+          "idempotency-key": idempotencyKey,
+          "user-agent": `chamber-terraform-evidence-action/${ACTION_VERSION}`,
+          "x-chamber-evidence-grant": preflight.grant,
+          "x-chamber-start-digest": preflight.startDigest,
+        },
       },
-    });
+      proxyEnv,
+    );
+    const bodyWritten = trackBodyWrites(request);
     const timeout = setTimeout(() => {
       captureAbort.abort();
       request.destroy();
@@ -332,7 +377,8 @@ function uploadRequest<TCapture>(
         },
       );
     });
-    request.once("error", () => {
+    // A destroyed request can emit more than one error; every one is handled.
+    request.on("error", () => {
       if (!responseSeen) {
         captureAbort.abort();
         settleReject(new AttemptNetworkError(bodyStarted));
@@ -346,11 +392,38 @@ function uploadRequest<TCapture>(
         bodyCompleted = true;
         request.end();
       })
-      .catch(() => {
+      .catch((error: unknown) => {
         request.destroy();
-        if (!responseSeen) settleReject(new AttemptNetworkError(true));
+        if (responseSeen) return;
+        // A capture that refused before writing a byte (oversized metadata, a
+        // replayed body) sent Chamber nothing it could record, so its own
+        // reason stands. Anything later, or any failure of the connection
+        // itself, leaves the outcome unknown.
+        if (
+          error instanceof SafeError &&
+          error.code !== "transport_aborted" &&
+          error.code !== "transport_write_failed" &&
+          !bodyWritten()
+        ) {
+          settleReject(error);
+          return;
+        }
+        settleReject(new AttemptNetworkError(true));
       });
   });
+}
+
+// Reports whether anything was written to the request's body.
+function trackBodyWrites(request: ClientRequest): () => boolean {
+  let written = false;
+  const write = request.write.bind(request) as (
+    ...args: Parameters<ClientRequest["write"]>
+  ) => boolean;
+  request.write = ((...args: Parameters<ClientRequest["write"]>): boolean => {
+    written = true;
+    return write(...args);
+  }) as ClientRequest["write"];
+  return () => written;
 }
 
 function retryableStatus(statusCode: number): boolean {
@@ -445,6 +518,7 @@ export async function submitWithFreshOIDC<TCapture>(
         attemptStart,
         limits,
         request.signal,
+        request.proxyEnv,
       );
     } catch (error) {
       if (!(error instanceof AttemptNetworkError)) throw error;
@@ -495,6 +569,7 @@ export async function submitWithFreshOIDC<TCapture>(
         request.writeBody,
         limits,
         request.signal,
+        request.proxyEnv,
       );
     } catch (error) {
       if (!(error instanceof AttemptNetworkError)) throw error;
