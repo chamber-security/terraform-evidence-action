@@ -2,18 +2,20 @@ import { randomUUID } from "node:crypto";
 
 import { discoverWorkspace, type CaptureResult, writeCapture } from "./capture";
 import {
+  commandEnvironment,
+  gitEnvironment,
   runBoundedCommand,
   spawnToolShow,
   type CommandRunner,
   type ShowSpawner,
 } from "./command";
-import { ACTION_VERSION, OIDC_AUDIENCE } from "./constants";
+import { ACTION_VERSION, DEFAULT_ENDPOINT, OIDC_AUDIENCE } from "./constants";
 import { SafeError } from "./errors";
 import { boundedGitHubJob, readPullRequestContext, requireSHA } from "./github";
 import { readInputs, requestedFailureMode } from "./inputs";
 import { resolvePaths } from "./paths";
 import { parseReceipt, ServerRejectionError } from "./response";
-import { resolveTool, TOOL_NAMES } from "./tool";
+import { findExecutable, resolveTool, TOOL_NAMES } from "./tool";
 import {
   submitWithFreshOIDC,
   type SubmitRequest,
@@ -42,6 +44,7 @@ export interface ActionCore {
 export interface ActionDependencies {
   core: ActionCore;
   env?: NodeJS.ProcessEnv;
+  platform?: NodeJS.Platform;
   runCommand?: CommandRunner;
   spawnShow?: ShowSpawner;
   now?: () => Date;
@@ -68,7 +71,6 @@ function diagnosticMessages(
   const name = TOOL_NAMES[tool];
   return {
     target_unknown: `${name} workspace discovery failed, so Chamber retained the plan without selecting a target.`,
-    workspace_discovery_failed: `${name} workspace discovery failed; the explicit instance was used.`,
     terraform_unavailable: `${name} is required in PATH for evidence capture.`,
     terraform_show_failed: `${name} show failed; Chamber retained only a safe failed-capture receipt.`,
     terraform_show_timeout: `${name} show exceeded the capture deadline and was stopped.`,
@@ -90,16 +92,17 @@ function diagnosticAnnotation(
   diagnostic: Diagnostic,
   tool: TerraformTool,
 ): string {
-  return (
-    diagnosticMessages(tool)[diagnostic.code] ??
-    `Chamber reported diagnostic ${diagnostic.code}.`
-  );
+  const messages = diagnosticMessages(tool);
+  // A code such as "constructor" must not reach the object's prototype.
+  return Object.hasOwn(messages, diagnostic.code)
+    ? (messages[diagnostic.code] ?? "")
+    : `Chamber reported diagnostic ${diagnostic.code}.`;
 }
 
 function emitDiagnostic(
   core: ActionCore,
   diagnostic: Diagnostic,
-  tool: TerraformTool = "terraform",
+  tool: TerraformTool,
 ): void {
   const message = diagnosticAnnotation(diagnostic, tool);
   switch (diagnostic.severity) {
@@ -120,6 +123,7 @@ function initializeOutputs(core: ActionCore): void {
     "status",
     "invocation-id",
     "revision-id",
+    "scan-id",
     "assessment-id",
     "analysis-status",
   ]) {
@@ -131,31 +135,64 @@ function writeReceiptOutputs(core: ActionCore, receipt: Receipt): void {
   core.setOutput("status", receipt.status);
   core.setOutput("invocation-id", receipt.invocation_id);
   core.setOutput("revision-id", receipt.revision_id ?? "");
-  core.setOutput("assessment-id", receipt.assessment_id ?? "");
+  core.setOutput("scan-id", receipt.scan_id ?? "");
+  // assessment-id is the deprecated name of scan-id, kept for v1 callers.
+  core.setOutput("assessment-id", receipt.scan_id ?? "");
   core.setOutput("analysis-status", receipt.analysis_status);
+}
+
+function isDefaultEndpoint(endpoint: URL): boolean {
+  return endpoint.href === new URL(DEFAULT_ENDPOINT).href;
+}
+
+// What executeAction has learnt by the time it fails, for the failure's
+// annotations.
+export interface ExecutionProgress {
+  tool?: TerraformTool;
 }
 
 export async function executeAction(
   dependencies: ActionDependencies,
+  progress: ExecutionProgress = {},
 ): Promise<ActionExecution> {
   const env = dependencies.env ?? process.env;
+  const platform = dependencies.platform ?? process.platform;
   const runCommand = dependencies.runCommand ?? runBoundedCommand;
   const now = dependencies.now ?? (() => new Date());
   const newSubmissionID = dependencies.newSubmissionID ?? randomUUID;
   const submit = dependencies.submit ?? submitWithFreshOIDC;
   const inputs = readInputs((name) => dependencies.core.getInput(name));
-  const tool = await resolveTool(inputs.tool, env);
+  if (!isDefaultEndpoint(inputs.endpoint)) {
+    dependencies.core.warning(
+      `Sending Terraform evidence to ${inputs.endpoint.host}, not Chamber's default endpoint. Remove the endpoint input unless Chamber gave you this host.`,
+    );
+  }
+  const tool = await resolveTool(inputs.tool, env, platform);
+  progress.tool = tool.tool;
+  const toolEnvironment = commandEnvironment(env, platform);
   const spawnShow: ShowSpawner =
     dependencies.spawnShow ??
-    ((args, cwd) => spawnToolShow(tool.tool, args, cwd));
+    ((args, cwd) => spawnToolShow(tool, args, cwd, toolEnvironment));
   const paths = await resolvePaths(
     env.GITHUB_WORKSPACE,
     inputs.workingDirectory,
     inputs.planFile,
   );
 
-  const git = await runCommand("git", ["rev-parse", "HEAD"], {
+  const gitPath = await findExecutable("git", env, platform);
+  if (gitPath === undefined) {
+    throw new SafeError(
+      "git_unavailable",
+      "The required git executable is unavailable.",
+    );
+  }
+  const git = await runCommand(gitPath, ["rev-parse", "HEAD"], {
     cwd: paths.workspace,
+    env: gitEnvironment(env, platform),
+    name: "git",
+    ...(dependencies.signal === undefined
+      ? {}
+      : { signal: dependencies.signal }),
   });
   if (git.exitCode !== 0) {
     throw new SafeError(
@@ -165,13 +202,22 @@ export async function executeAction(
   }
   const checkoutSHA = requireSHA(git.stdout, "git rev-parse HEAD");
   const githubSHA = requireSHA(env.GITHUB_SHA, "GITHUB_SHA");
-  const pullRequest = await readPullRequestContext(env.GITHUB_EVENT_PATH);
+  const pullRequest = await readPullRequestContext(
+    env.GITHUB_EVENT_PATH,
+    env.GITHUB_EVENT_NAME,
+  );
   const selection = await discoverWorkspace(
     runCommand,
     paths.workingDirectoryAbsolute,
     inputs.evidence,
     inputs.instance,
-    tool.tool,
+    tool,
+    {
+      env: toolEnvironment,
+      ...(dependencies.signal === undefined
+        ? {}
+        : { signal: dependencies.signal }),
+    },
   );
   const submissionID = newSubmissionID();
   if (
@@ -235,6 +281,7 @@ export async function executeAction(
       workingDirectory: paths.workingDirectory,
       selector: selection.selector,
     },
+    proxyEnv: env,
     getOIDCToken: async () => {
       const token = await dependencies.core.getIDToken(OIDC_AUDIENCE);
       dependencies.core.setSecret(token);
@@ -285,8 +332,9 @@ export async function runAction(
     (name: string): string => core.getInput(name),
   );
   initializeOutputs(core);
+  const progress: ExecutionProgress = {};
   try {
-    const execution = await executeAction(dependencies);
+    const execution = await executeAction(dependencies, progress);
     writeReceiptOutputs(core, execution.receipt);
     for (const diagnostic of execution.receipt.diagnostics) {
       emitDiagnostic(core, diagnostic, execution.tool);
@@ -320,7 +368,7 @@ export async function runAction(
       core.setOutput("status", error.status);
       core.setOutput("invocation-id", error.invocationID ?? "");
       for (const diagnostic of error.diagnostics)
-        emitDiagnostic(core, diagnostic);
+        emitDiagnostic(core, diagnostic, progress.tool ?? "terraform");
     } else {
       core.setOutput("status", "action_failed");
     }

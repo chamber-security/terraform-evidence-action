@@ -1,8 +1,13 @@
 import assert from "node:assert/strict";
-import { createServer, type IncomingMessage, type Server } from "node:http";
+import {
+  createServer,
+  request as httpRequest,
+  type IncomingMessage,
+  type Server,
+} from "node:http";
 import test from "node:test";
 
-import { AmbiguousTransportError } from "../src/errors";
+import { AmbiguousTransportError, SafeError } from "../src/errors";
 import { writeWithBackpressure } from "../src/multipart";
 import { submitWithFreshOIDC } from "../src/transport";
 import type { StartV1 } from "../src/types";
@@ -338,5 +343,253 @@ void test("returns a preflight rejection without starting Terraform or fetching 
     assert.equal(bodyCalls, 0);
   } finally {
     await close(server);
+  }
+});
+
+void test("retries a preflight whose response body is cut off", async () => {
+  let preflights = 0;
+  const server = createServer((request, response) => {
+    if (request.url === "/evidence/preflight") {
+      preflights += 1;
+      void readBody(request).then(() => {
+        if (preflights === 1) {
+          response.writeHead(200, {
+            "content-type": "application/json",
+            "content-length": "4096",
+          });
+          response.write('{"data":');
+          setTimeout(() => request.socket.destroy(), 10);
+          return;
+        }
+        response.writeHead(200, { "content-type": "application/json" });
+        response.end(grantResponse());
+      });
+      return;
+    }
+    request.resume();
+    request.on("end", () => {
+      response.writeHead(202, { "content-type": "application/json" });
+      response.end("{}");
+    });
+  });
+  const endpoint = await listen(server);
+  const tokens = [token("first"), token("second"), token("third")];
+  try {
+    const result = await submitWithFreshOIDC({
+      endpoint,
+      start,
+      material,
+      getOIDCToken: async () => tokens.shift() ?? "",
+      writeBody: async (request, _boundary, signal) => {
+        await writeWithBackpressure(request, "body", signal);
+        return undefined;
+      },
+      sleep: async () => undefined,
+      limits: { preflightTimeoutMs: 5000, requestTimeoutMs: 5000 },
+    });
+    assert.equal(result.response.statusCode, 202);
+    assert.equal(result.attempts, 2);
+    assert.equal(preflights, 2);
+  } finally {
+    await close(server);
+  }
+});
+
+function grantingServer(onUpload: (request: IncomingMessage) => void): Server {
+  return createServer((request, response) => {
+    if (request.url === "/evidence/preflight") {
+      request.resume();
+      request.on("end", () => {
+        response.writeHead(200, { "content-type": "application/json" });
+        response.end(grantResponse());
+      });
+      return;
+    }
+    onUpload(request);
+    request.resume();
+  });
+}
+
+void test("keeps a capture's own refusal when it sent nothing", async () => {
+  const server = grantingServer(() => undefined);
+  const endpoint = await listen(server);
+  let tokenCalls = 0;
+  try {
+    await assert.rejects(
+      submitWithFreshOIDC({
+        endpoint,
+        start,
+        material,
+        getOIDCToken: async () => {
+          tokenCalls += 1;
+          return token(String(tokenCalls));
+        },
+        writeBody: () => {
+          throw new SafeError(
+            "metadata_limit_exceeded",
+            "Terraform evidence metadata exceeds the protocol limit.",
+          );
+        },
+        limits: { preflightTimeoutMs: 5000, requestTimeoutMs: 5000 },
+      }),
+      (error: unknown) =>
+        error instanceof SafeError &&
+        !(error instanceof AmbiguousTransportError) &&
+        error.code === "metadata_limit_exceeded",
+    );
+    assert.equal(tokenCalls, 2);
+  } finally {
+    await close(server);
+  }
+});
+
+void test("reports ambiguity for a capture that refused after sending part of its body", async () => {
+  const server = grantingServer(() => undefined);
+  const endpoint = await listen(server);
+  let tokenCalls = 0;
+  try {
+    await assert.rejects(
+      submitWithFreshOIDC({
+        endpoint,
+        start,
+        material,
+        getOIDCToken: async () => {
+          tokenCalls += 1;
+          return token(String(tokenCalls));
+        },
+        writeBody: async (request, _boundary, signal) => {
+          await writeWithBackpressure(request, "partial", signal);
+          throw new SafeError("completion_missing", "no completion");
+        },
+        limits: { preflightTimeoutMs: 5000, requestTimeoutMs: 5000 },
+      }),
+      AmbiguousTransportError,
+    );
+  } finally {
+    await close(server);
+  }
+});
+
+// Forwards only the endpoint's two routes, to the endpoint itself.
+async function forwardProxy(endpoint: URL): Promise<{
+  server: Server;
+  url: URL;
+  seen: string[];
+}> {
+  const routes = new Map(
+    [`${endpoint.href}/preflight`, endpoint.href].map((route) => [
+      route,
+      new URL(route),
+    ]),
+  );
+  const seen: string[] = [];
+  const server = createServer((request, response) => {
+    seen.push(`${request.method ?? ""} ${request.url ?? ""}`);
+    const destination = routes.get(request.url ?? "");
+    if (destination === undefined) {
+      response.writeHead(403);
+      response.end();
+      return;
+    }
+    const upstream = httpRequest(
+      destination,
+      { method: request.method, headers: request.headers },
+      (answer) => {
+        response.writeHead(answer.statusCode ?? 502, answer.headers);
+        answer.pipe(response);
+      },
+    );
+    request.pipe(upstream);
+  });
+  const url = await listen(server);
+  return { server, url: new URL(url.origin), seen };
+}
+
+void test("sends through the proxy HTTP_PROXY names, unless NO_PROXY lists the host", async () => {
+  const target = grantingServer(() => undefined);
+  target.on("request", (request: IncomingMessage, response) => {
+    if (request.url === "/evidence") {
+      request.on("end", () => {
+        response.writeHead(202, { "content-type": "application/json" });
+        response.end("{}");
+      });
+    }
+  });
+  const endpoint = await listen(target);
+  const proxy = await forwardProxy(endpoint);
+  let tokenCalls = 0;
+  const submit = (proxyEnv: NodeJS.ProcessEnv) =>
+    submitWithFreshOIDC({
+      endpoint,
+      start,
+      material,
+      proxyEnv,
+      getOIDCToken: async () => {
+        tokenCalls += 1;
+        return token(String(tokenCalls));
+      },
+      writeBody: async (request, _boundary, signal) => {
+        await writeWithBackpressure(request, "body", signal);
+        return undefined;
+      },
+      limits: { preflightTimeoutMs: 5000, requestTimeoutMs: 5000 },
+    });
+  try {
+    const proxied = await submit({ HTTP_PROXY: proxy.url.href });
+    assert.equal(proxied.response.statusCode, 202);
+    assert.deepEqual(proxy.seen, [
+      `POST ${endpoint.href}/preflight`,
+      `POST ${endpoint.href}`,
+    ]);
+    const direct = await submit({
+      http_proxy: proxy.url.href,
+      NO_PROXY: "127.0.0.1",
+    });
+    assert.equal(direct.response.statusCode, 202);
+    assert.equal(proxy.seen.length, 2);
+  } finally {
+    await close(proxy.server);
+    await close(target);
+  }
+});
+
+void test("tunnels an HTTPS endpoint through the proxy HTTPS_PROXY names, and ignores HTTP_PROXY for it", async () => {
+  // The proxy refuses the tunnel, so no TLS server is needed: what matters is
+  // that the Action asked it for one.
+  const seen: string[] = [];
+  const proxy = createServer();
+  proxy.on("connect", (request: IncomingMessage, socket) => {
+    seen.push(`CONNECT ${request.url ?? ""}`);
+    socket.end("HTTP/1.1 403 Forbidden\r\n\r\n");
+  });
+  const proxyURL = await listen(proxy);
+  const endpoint = new URL(
+    "https://chamber.example.test/integrations/github-actions/terraform-evidence",
+  );
+  const submit = (proxyEnv: NodeJS.ProcessEnv) =>
+    submitWithFreshOIDC({
+      endpoint,
+      start,
+      material,
+      proxyEnv,
+      getOIDCToken: async () => token("proxy"),
+      writeBody: async () => undefined,
+      sleep: async () => undefined,
+      limits: {
+        retryAttempts: 1,
+        preflightTimeoutMs: 5000,
+        requestTimeoutMs: 5000,
+      },
+    });
+  try {
+    await assert.rejects(submit({ https_proxy: proxyURL.origin }));
+    assert.deepEqual(seen, ["CONNECT chamber.example.test:443"]);
+    // HTTP_PROXY alone doesn't apply to an https: endpoint: the request goes
+    // direct and fails on the unresolvable .test name, never reaching the
+    // proxy.
+    await assert.rejects(submit({ HTTP_PROXY: proxyURL.origin }));
+    assert.deepEqual(seen, ["CONNECT chamber.example.test:443"]);
+  } finally {
+    await close(proxy);
   }
 });

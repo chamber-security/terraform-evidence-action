@@ -5,7 +5,7 @@ import test from "node:test";
 import { ACTION_VERSION, OIDC_AUDIENCE } from "../src/constants";
 
 void test("freezes the version and exact OIDC audience", () => {
-  assert.equal(ACTION_VERSION, "1.1.1");
+  assert.equal(ACTION_VERSION, "1.2.0");
   assert.equal(
     OIDC_AUDIENCE,
     "https://api.chambersecurity.io/terraform-evidence",
@@ -28,6 +28,16 @@ void test("declares the Node 24 JavaScript runtime and exact public surface", as
     "endpoint",
   ]) {
     assert.match(metadata, new RegExp(`^  ${input}:`, "mu"));
+  }
+  for (const output of [
+    "status",
+    "invocation-id",
+    "revision-id",
+    "scan-id",
+    "assessment-id",
+    "analysis-status",
+  ]) {
+    assert.match(metadata, new RegExp(`^  ${output}:`, "mu"));
   }
   for (const forbidden of [
     "organization-id",

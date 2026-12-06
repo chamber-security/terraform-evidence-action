@@ -6,10 +6,36 @@ export function createMultipartBoundary(): string {
   return `chamber-${randomBytes(24).toString("hex")}`;
 }
 
+// A destroyed, ended or errored stream never emits drain, error or close
+// again, so waiting on one would hang until the capture deadline.
+function closedForWriting(destination: NodeJS.WritableStream): boolean {
+  const stream = destination as NodeJS.WritableStream & {
+    destroyed?: boolean;
+    closed?: boolean;
+    writableEnded?: boolean;
+    errored?: unknown;
+  };
+  return (
+    stream.destroyed === true ||
+    stream.closed === true ||
+    stream.writableEnded === true ||
+    (stream.errored !== undefined && stream.errored !== null) ||
+    !stream.writable
+  );
+}
+
+function writeFailed(): SafeError {
+  return new SafeError(
+    "transport_write_failed",
+    "The evidence connection closed while streaming.",
+  );
+}
+
 async function waitForDrain(
   destination: NodeJS.WritableStream,
   signal: AbortSignal,
 ): Promise<void> {
+  if (closedForWriting(destination)) throw writeFailed();
   await new Promise<void>((resolve, reject) => {
     const cleanup = (): void => {
       destination.off("drain", onDrain);
@@ -23,21 +49,11 @@ async function waitForDrain(
     };
     const onError = (): void => {
       cleanup();
-      reject(
-        new SafeError(
-          "transport_write_failed",
-          "The evidence connection closed while streaming.",
-        ),
-      );
+      reject(writeFailed());
     };
     const onClose = (): void => {
       cleanup();
-      reject(
-        new SafeError(
-          "transport_write_failed",
-          "The evidence connection closed while streaming.",
-        ),
-      );
+      reject(writeFailed());
     };
     const onAbort = (): void => {
       cleanup();
@@ -67,6 +83,7 @@ export async function writeWithBackpressure(
       "The evidence connection was cancelled.",
     );
   }
+  if (closedForWriting(destination)) throw writeFailed();
   if (!destination.write(value)) {
     await waitForDrain(destination, signal);
   }

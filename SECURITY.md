@@ -10,9 +10,10 @@ repository metadata, or a reproduction with customer data.
 Supported releases are the current immutable `v1.x.y` release and the moving `v1`
 major tag. Security fixes are shipped in a new immutable release. Repository rulesets
 let only the promotion workflow's GitHub App create release tags or move `v1`, and
-nobody can move or delete a `v1.x.y` tag. The workflow tags only a commit on `main`
-that passed CI, and `v1` is moved by a separate run once the release's acceptance has
-passed. [RELEASING.md](RELEASING.md) describes the procedure. Customers with strict
+nobody can move or delete a `v1.x.y` tag. The workflow tags only a commit that reached
+`main` through a pull request and passed CI; GitHub doesn't require an approving
+review before that merge. `v1` is moved, and its release marked Latest, by a separate
+run once the release's acceptance has passed. [RELEASING.md](RELEASING.md) describes the procedure. Customers with strict
 supply-chain controls should pin a release's full commit SHA rather than `v1`.
 
 This repository takes issues but not outside pull requests; see
@@ -34,7 +35,18 @@ printed. Terraform runs with the null device in place of the step's output,
 environment, path, state and summary files, so a wrapper that records output
 through them, such as `hashicorp/setup-terraform`'s, writes nowhere.
 Releases before 1.0.5 didn't do this: with that wrapper on, the evidence step's
-`stdout` output held the plan or state JSON.
+`stdout` output held the plan or state JSON. A wrapper left on still holds the tool's
+whole stdout and stderr in the runner's memory before it writes them to the null
+device; set `terraform_wrapper: false` or `tofu_wrapper: false` to avoid that. On
+Windows the Action can't start a wrapper at all, so turn it off there.
+
+The Action starts Terraform, OpenTofu and Git by absolute path, found on `PATH` with
+relative and empty entries skipped, so files in the checked-out repository can't stand
+in for them. The commands get that same `PATH`, so a wrapper's `#!/usr/bin/env node`
+can't find a program in the repository either. Terraform runs with `TF_LOG` and `TF_LOG_PATH` unset, so it writes no
+debug log, and Git gets only the environment it needs to read the commit. When a
+capture stops, the Action ends the tool's whole process group, so a wrapper's child
+doesn't outlive it.
 
 Chamber treats the transport as GitHub-authenticated but the checkout, outcome, and
 evidence association as client-attested. See the README for the documented Terraform

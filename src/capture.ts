@@ -1,15 +1,16 @@
-import { createGzip } from "node:zlib";
-
-import type { CommandRunner, ShowProcess, ShowSpawner } from "./command";
+import {
+  type CommandOptions,
+  type CommandRunner,
+  FORCE_KILL_DELAY_MS,
+  type ShowProcess,
+  type ShowSpawner,
+} from "./command";
 import { LIMITS } from "./constants";
 import { SafeError } from "./errors";
-import { MultipartWriter, writeWithBackpressure } from "./multipart";
-import type {
-  CompletionV1,
-  EvidenceKind,
-  StartV1,
-  TerraformTool,
-} from "./types";
+import { GZIP_CLOSING_BYTES, GzipPieces } from "./gzip";
+import { MultipartWriter } from "./multipart";
+import type { ResolvedTool } from "./tool";
+import type { CompletionV1, EvidenceKind, StartV1 } from "./types";
 
 const INSTANCE_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$/;
 
@@ -55,54 +56,11 @@ export async function discoverWorkspace(
   workingDirectoryAbsolute: string,
   evidenceKind: EvidenceKind,
   explicitInstance: string | undefined,
-  tool: TerraformTool = "terraform",
+  tool: ResolvedTool,
+  options: Omit<CommandOptions, "cwd"> = {},
 ): Promise<WorkspaceSelection> {
-  let result;
-  try {
-    result = await runCommand(tool, ["workspace", "show"], {
-      cwd: workingDirectoryAbsolute,
-    });
-  } catch (error) {
-    if (error instanceof SafeError) {
-      if (explicitInstance !== undefined) {
-        return {
-          instance: explicitInstance,
-          selector: explicitInstance,
-          captureAllowed: true,
-          diagnosticCode: "workspace_discovery_failed",
-        };
-      }
-      return {
-        selector: "",
-        captureAllowed: evidenceKind === "plan",
-        // Chamber's diagnostic codes name Terraform for either tool.
-        diagnosticCode:
-          error.code === `${tool}_unavailable`
-            ? "terraform_unavailable"
-            : "target_unknown",
-      };
-    }
-    throw error;
-  }
-
-  const workspaceValid =
-    result.exitCode === 0 && INSTANCE_PATTERN.test(result.stdout);
-  if (!workspaceValid) {
-    if (explicitInstance !== undefined) {
-      return {
-        instance: explicitInstance,
-        selector: explicitInstance,
-        captureAllowed: true,
-        diagnosticCode: "workspace_discovery_failed",
-      };
-    }
-    return {
-      selector: "",
-      captureAllowed: evidenceKind === "plan",
-      diagnosticCode: "target_unknown",
-    };
-  }
-
+  // An explicit instance is the selector, and Chamber isn't told the workspace
+  // alongside it, so there's nothing to discover.
   if (explicitInstance !== undefined) {
     return {
       instance: explicitInstance,
@@ -110,6 +68,44 @@ export async function discoverWorkspace(
       captureAllowed: true,
     };
   }
+  const unavailable: WorkspaceSelection = {
+    selector: "",
+    captureAllowed: evidenceKind === "plan",
+    // Chamber's diagnostic codes name Terraform for either tool.
+    diagnosticCode: "terraform_unavailable",
+  };
+  if (tool.path === undefined) return unavailable;
+  let result;
+  try {
+    result = await runCommand(tool.path, ["workspace", "show"], {
+      ...options,
+      cwd: workingDirectoryAbsolute,
+      name: tool.tool,
+    });
+  } catch (error) {
+    if (error instanceof SafeError) {
+      if (error.code === "action_cancelled") throw error;
+      return error.code === `${tool.tool}_unavailable`
+        ? unavailable
+        : {
+            selector: "",
+            captureAllowed: evidenceKind === "plan",
+            diagnosticCode: "target_unknown",
+          };
+    }
+    throw error;
+  }
+
+  const workspaceValid =
+    result.exitCode === 0 && INSTANCE_PATTERN.test(result.stdout);
+  if (!workspaceValid) {
+    return {
+      selector: "",
+      captureAllowed: evidenceKind === "plan",
+      diagnosticCode: "target_unknown",
+    };
+  }
+
   if (result.stdout !== "default") {
     return {
       instance: result.stdout,
@@ -143,6 +139,17 @@ async function consumeStderr(
   return { bytes, truncated };
 }
 
+// Compressing in batches keeps the ratio close to one continuous stream while
+// bounding what the Action holds in memory.
+const COMPRESSION_BATCH_BYTES = 256 * 1024;
+
+function transportAborted(): SafeError {
+  return new SafeError(
+    "transport_aborted",
+    "The evidence connection was cancelled while streaming.",
+  );
+}
+
 async function pumpShow(
   writer: MultipartWriter,
   process: ShowProcess,
@@ -153,25 +160,36 @@ async function pumpShow(
     diagnosticCode?: string;
   }
 > {
-  const gzip = createGzip();
+  const gzip = new GzipPieces();
   let uncompressedBytes = 0;
   let compressedBytes = 0;
   let diagnosticCode: string | undefined;
   let forceKillTimer: NodeJS.Timeout | undefined;
+  let exited = false;
 
   type CompletionOutcome =
     | { ok: true; value: Awaited<ShowProcess["completion"]> }
     | { ok: false; error: unknown };
-  const completion: Promise<CompletionOutcome> = process.completion.then(
-    (value) => ({ ok: true, value }),
-    (error: unknown) => ({ ok: false, error }),
-  );
+  // The SIGKILL escalation stays armed until the tool has exited, however the
+  // capture ends: a transport failure returns long before a tool that ignores
+  // SIGTERM would.
+  const completion: Promise<CompletionOutcome> = process.completion
+    .then(
+      (value): CompletionOutcome => ({ ok: true, value }),
+      (error: unknown): CompletionOutcome => ({ ok: false, error }),
+    )
+    .then((outcome) => {
+      exited = true;
+      if (forceKillTimer !== undefined) clearTimeout(forceKillTimer);
+      return outcome;
+    });
   const stderr = consumeStderr(process, limits.stderrBytes);
   const kill = (): void => {
+    if (exited) return;
     process.kill("SIGTERM");
     forceKillTimer ??= setTimeout(() => {
       process.kill("SIGKILL");
-    }, 1000);
+    }, FORCE_KILL_DELAY_MS);
     forceKillTimer.unref();
   };
   const onAbort = (): void => {
@@ -184,101 +202,94 @@ async function pumpShow(
   }, limits.captureTimeoutMs);
   timeout.unref();
 
-  const compressedPump = (async (): Promise<void> => {
-    let sizeExceeded = false;
-    for await (const value of gzip) {
-      const chunk = Buffer.isBuffer(value)
-        ? value
-        : Buffer.from(value as Uint8Array);
-      if (
-        sizeExceeded ||
-        compressedBytes + chunk.length > limits.compressedEvidenceBytes
-      ) {
-        sizeExceeded = true;
-        continue;
-      }
-      compressedBytes += chunk.length;
-      try {
-        await writer.writeEvidence(chunk);
-      } catch {
-        gzip.destroy();
-        throw new SafeError(
-          "transport_write_failed",
-          "The evidence connection closed while streaming.",
-        );
-      }
+  // One loop reads the tool and writes the request, so a failed write stops
+  // the tool and the read at once, and there's no second task whose failure
+  // could go unobserved.
+  const transport = { failed: false };
+  const send = async (piece: Buffer): Promise<void> => {
+    try {
+      await writer.writeEvidence(piece);
+    } catch (error) {
+      transport.failed = true;
+      throw error;
     }
-    if (sizeExceeded) {
-      throw new SafeError(
-        "compressed_evidence_size_limit_exceeded",
-        "Compressed Terraform evidence exceeded the transport limit.",
-      );
+    compressedBytes += piece.length;
+  };
+  // Sends a batch only if the stream can still be closed within the limit
+  // after it.
+  const sendBatch = async (input: Buffer): Promise<boolean> => {
+    const piece = gzip.compress(input);
+    if (
+      compressedBytes + piece.length + GZIP_CLOSING_BYTES >
+      limits.compressedEvidenceBytes
+    ) {
+      return false;
     }
-  })();
+    gzip.commit(input);
+    await send(piece);
+    return true;
+  };
 
   try {
     let sourceError: unknown;
     try {
-      for await (const value of process.stdout) {
-        if (signal.aborted) {
-          throw new SafeError(
-            "transport_aborted",
-            "The evidence connection was cancelled.",
-          );
+      await send(gzip.header());
+      let batch: Buffer[] = [];
+      let batchBytes = 0;
+      const sendPending = async (): Promise<boolean> => {
+        if (batchBytes === 0) return true;
+        const input = Buffer.concat(batch, batchBytes);
+        batch = [];
+        batchBytes = 0;
+        return await sendBatch(input);
+      };
+      try {
+        for await (const value of process.stdout) {
+          if (signal.aborted) throw transportAborted();
+          const chunk = Buffer.isBuffer(value)
+            ? value
+            : Buffer.from(value as Uint8Array);
+          if (uncompressedBytes + chunk.length > limits.evidenceBytes) {
+            diagnosticCode = "evidence_size_limit_exceeded";
+            break;
+          }
+          uncompressedBytes += chunk.length;
+          batch.push(chunk);
+          batchBytes += chunk.length;
+          if (batchBytes >= COMPRESSION_BATCH_BYTES && !(await sendPending())) {
+            diagnosticCode = "compressed_evidence_size_limit_exceeded";
+            break;
+          }
         }
-        const chunk = Buffer.isBuffer(value)
-          ? value
-          : Buffer.from(value as Uint8Array);
-        if (uncompressedBytes + chunk.length > limits.evidenceBytes) {
-          diagnosticCode = "evidence_size_limit_exceeded";
-          kill();
-          break;
-        }
-        uncompressedBytes += chunk.length;
-        await writeWithBackpressure(gzip, chunk, signal);
+      } catch (error) {
+        if (transport.failed || signal.aborted) throw error;
+        sourceError = error;
       }
+      if (
+        diagnosticCode === undefined &&
+        sourceError === undefined &&
+        !(await sendPending())
+      ) {
+        diagnosticCode = "compressed_evidence_size_limit_exceeded";
+      }
+      if (diagnosticCode !== undefined || sourceError !== undefined) kill();
+      // Whatever was sent, the evidence part ends as a complete gzip stream,
+      // so Chamber records a failed capture rather than an aborted transport.
+      await send(gzip.closing());
     } catch (error) {
-      sourceError = error;
-    } finally {
-      gzip.end();
-    }
-
-    let compressedError: unknown;
-    try {
-      await compressedPump;
-    } catch (error) {
-      compressedError = error;
-    }
-    if (
-      signal.aborted ||
-      (sourceError instanceof SafeError &&
-        (sourceError.code === "transport_aborted" ||
-          sourceError.code === "transport_write_failed")) ||
-      (compressedError instanceof SafeError &&
-        compressedError.code === "transport_write_failed")
-    ) {
-      kill();
-      throw new SafeError(
-        "transport_aborted",
-        "The evidence connection was cancelled while streaming.",
-      );
-    }
-    if (
-      compressedError instanceof SafeError &&
-      compressedError.code === "compressed_evidence_size_limit_exceeded"
-    ) {
-      kill();
-      diagnosticCode = compressedError.code;
+      if (transport.failed || signal.aborted) {
+        kill();
+        throw transportAborted();
+      }
+      throw error;
     }
     if (sourceError !== undefined && diagnosticCode === undefined) {
       diagnosticCode = "terraform_show_failed";
-      kill();
     }
 
     const completed = await completion;
     const stderrResult = await stderr;
-    const abortedAfterCapture = (): boolean => signal.aborted;
-    if (abortedAfterCapture()) {
+    if (signal.aborted) {
       throw new SafeError(
         "transport_aborted",
         "The evidence connection was cancelled.",
@@ -309,7 +320,6 @@ async function pumpShow(
   } finally {
     clearTimeout(timeout);
     signal.removeEventListener("abort", onAbort);
-    if (forceKillTimer !== undefined) clearTimeout(forceKillTimer);
   }
 }
 
@@ -357,9 +367,13 @@ export async function writeCapture(
     };
   }
 
+  // The plan file always starts with ./, so no name reads as an option:
+  // Terraform removes -no-color and -compact-warnings from anywhere in its
+  // arguments before it parses them, "--" included, and show would then print
+  // the current state as if it were the plan. "--" also ends show's options.
   const showArguments =
     request.evidenceKind === "plan"
-      ? ["show", "-json", request.planFile ?? ""]
+      ? ["show", "-json", "--", `./${request.planFile ?? ""}`]
       : ["show", "-json"];
   let process: ShowProcess;
   try {
@@ -367,12 +381,14 @@ export async function writeCapture(
       showArguments,
       request.workingDirectoryAbsolute,
     );
-  } catch {
+  } catch (error) {
+    const diagnosticCode =
+      error instanceof SafeError ? error.code : "terraform_show_failed";
     const completion: CompletionV1 = {
       schema_version: 1,
       capture_status: "failed",
       capture_completed_at: request.now().toISOString(),
-      capture_diagnostic_code: "terraform_show_failed",
+      capture_diagnostic_code: diagnosticCode,
     };
     await writer.writeJSONPart(
       "completion",
@@ -382,7 +398,7 @@ export async function writeCapture(
     writer.assertCompleted();
     return {
       captureStatus: "failed",
-      diagnosticCode: "terraform_show_failed",
+      diagnosticCode,
       stderrBytes: 0,
       stderrTruncated: false,
       uncompressedBytes: 0,

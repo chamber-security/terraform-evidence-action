@@ -125,3 +125,66 @@ void test("reads the tool input", () => {
       error instanceof SafeError && error.code === "invalid_tool",
   );
 });
+
+void test("an endpoint override may change only the host", () => {
+  const route = "/integrations/github-actions/terraform-evidence";
+  for (const endpoint of [
+    `https://chamber.example.test${route}`,
+    `https://chamber.example.test${route}/`,
+    `https://chamber.example.test:8443${route}`,
+  ]) {
+    assert.equal(
+      read({ evidence: "plan", "plan-file": "plan", endpoint }).endpoint.href,
+      new URL(endpoint).origin + route,
+      endpoint,
+    );
+  }
+  for (const endpoint of [
+    "https://chamber.example.test/evidence",
+    "https://chamber.example.test/",
+    `https://chamber.example.test${route}/preflight`,
+    `https://chamber.example.test/prefix${route}`,
+    `https://chamber.example.test${route}//`,
+    `https://chamber.example.test${route}?tenant=other`,
+    `https://chamber.example.test${route}?`,
+    `https://chamber.example.test${route}#fragment`,
+    `https://chamber.example.test${route}#`,
+    `https://user:secret@chamber.example.test${route}`,
+    `http://chamber.example.test${route}`,
+  ]) {
+    assert.throws(
+      () => read({ evidence: "plan", "plan-file": "plan", endpoint }),
+      (error: unknown) =>
+        error instanceof SafeError && error.code === "invalid_endpoint",
+      endpoint,
+    );
+  }
+});
+
+void test("rejects a working directory with control characters", () => {
+  assert.equal(
+    read({ evidence: "plan", "plan-file": "plan" }).workingDirectory,
+    ".",
+  );
+  assert.equal(
+    read({
+      evidence: "plan",
+      "plan-file": "plan",
+      "working-directory": " terraform/prod ",
+    }).workingDirectory,
+    "terraform/prod",
+  );
+  for (const value of ["terraform\nprod", "terraform\u0000prod", "a\u007f"]) {
+    assert.throws(
+      () =>
+        read({
+          evidence: "plan",
+          "plan-file": "plan",
+          "working-directory": value,
+        }),
+      (error: unknown) =>
+        error instanceof SafeError && error.code === "invalid_input",
+      JSON.stringify(value),
+    );
+  }
+});

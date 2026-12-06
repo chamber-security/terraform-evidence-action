@@ -33,7 +33,7 @@ inputs:
     required: false
     default: warn
   endpoint:
-    description: Advanced HTTPS endpoint override for tunnel and integration testing.
+    description: Advanced HTTPS endpoint override for tunnel and integration testing. Only the host may change, and the Action warns whenever it does.
     required: false
     default: https://api.chambersecurity.io/integrations/github-actions/terraform-evidence
 
@@ -44,8 +44,10 @@ outputs:
     description: Chamber evidence invocation identifier, when allocated.
   revision-id:
     description: Reduced plan or state revision identifier, when accepted.
+  scan-id:
+    description: Chamber estate scan identifier, when accepted evidence requested one.
   assessment-id:
-    description: Estate assessment identifier, when available.
+    description: Deprecated alias of scan-id, kept for v1 workflows that read it.
   analysis-status:
     description: Current analysis coordination status.
 

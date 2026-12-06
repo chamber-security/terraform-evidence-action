@@ -1,10 +1,11 @@
-import { spawn } from "node:child_process";
+import { type ChildProcess, spawn } from "node:child_process";
 import { devNull } from "node:os";
+import path from "node:path";
 import type { Readable } from "node:stream";
 
 import { LIMITS } from "./constants";
 import { SafeError } from "./errors";
-import { TOOL_NAMES } from "./tool";
+import { absoluteSearchPath, type ResolvedTool, TOOL_NAMES } from "./tool";
 import type { TerraformTool } from "./types";
 
 // A step records its outputs, environment, path, state and job summary by
@@ -35,13 +36,82 @@ const ACTIONS_RUNTIME_VARIABLES = [
   "ACTIONS_RUNTIME_URL",
 ] as const;
 
+// TF_LOG, TF_LOG_PATH, TF_LOG_CORE, TF_LOG_PROVIDER and the plugin SDK's
+// TF_LOG_SDK_* (whose TF_LOG_SDK_PROTO_DATA_DIR writes every provider message
+// to disk) would have show trace provider calls and state, secrets included,
+// to the job log or a file. The capture never writes those traces.
+const TERRAFORM_LOG_PREFIX = "TF_LOG";
+
+// Names on Windows are case-insensitive, so a variable set as Github_Output
+// is the same variable as GITHUB_OUTPUT.
+function keyMatcher(platform: NodeJS.Platform): (name: string) => string {
+  return platform === "win32" ? (name) => name.toUpperCase() : (name) => name;
+}
+
+// An empty PATH means the working directory to the C library's program
+// lookup, so a PATH with no absolute entry is left out instead.
+function setSearchPath(
+  child: NodeJS.ProcessEnv,
+  name: string,
+  value: string,
+  platform: NodeJS.Platform,
+): void {
+  const searchPath = absoluteSearchPath(value, platform);
+  if (searchPath !== "") child[name] = searchPath;
+}
+
 export function commandEnvironment(
   env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
 ): NodeJS.ProcessEnv {
-  const child: NodeJS.ProcessEnv = { ...env };
+  const key = keyMatcher(platform);
+  const replaced = new Set<string>([
+    ...GITHUB_FILE_COMMANDS,
+    ...ACTIONS_RUNTIME_VARIABLES,
+  ]);
+  const child: NodeJS.ProcessEnv = {};
+  for (const [name, value] of Object.entries(env)) {
+    if (value === undefined) continue;
+    const normalized = key(name);
+    if (replaced.has(normalized) || normalized.startsWith(TERRAFORM_LOG_PREFIX))
+      continue;
+    if (normalized === "PATH") setSearchPath(child, name, value, platform);
+    else child[name] = value;
+  }
   for (const name of GITHUB_FILE_COMMANDS) child[name] = devNull;
-  for (const name of ACTIONS_RUNTIME_VARIABLES)
-    Reflect.deleteProperty(child, name);
+  return child;
+}
+
+// git rev-parse reads only the repository and Git's own configuration, such
+// as the safe.directory entry actions/checkout writes for a container job, so
+// it gets those and nothing else: no OIDC request token, cloud credentials or
+// Terraform variables.
+const GIT_VARIABLES = [
+  "PATH",
+  "HOME",
+  "USER",
+  "XDG_CONFIG_HOME",
+  "SYSTEMROOT",
+  "COMSPEC",
+  "USERPROFILE",
+  "HOMEDRIVE",
+  "HOMEPATH",
+] as const;
+
+export function gitEnvironment(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): NodeJS.ProcessEnv {
+  const key = keyMatcher(platform);
+  const kept = new Set<string>(GIT_VARIABLES);
+  const child: NodeJS.ProcessEnv = {};
+  for (const [name, value] of Object.entries(env)) {
+    if (value === undefined) continue;
+    const normalized = key(name);
+    if (normalized === "PATH") setSearchPath(child, name, value, platform);
+    else if (kept.has(normalized) || normalized.startsWith("GIT_"))
+      child[name] = value;
+  }
   return child;
 }
 
@@ -57,6 +127,14 @@ export interface CommandOptions {
   timeoutMs?: number;
   stdoutLimit?: number;
   stderrLimit?: number;
+  // The environment the command gets; the parent's, through
+  // commandEnvironment, when omitted.
+  env?: NodeJS.ProcessEnv;
+  // Stops the command when the job is cancelled.
+  signal?: AbortSignal;
+  // The command's name in diagnostic codes, such as git_unavailable; the
+  // executable's file name when omitted.
+  name?: string;
 }
 
 export type CommandRunner = (
@@ -65,18 +143,98 @@ export type CommandRunner = (
   options: CommandOptions,
 ) => Promise<CommandResult>;
 
+// A Terraform or OpenTofu wrapper starts the real binary as its own child, and
+// the binary starts provider plugins. On POSIX each command runs as the leader
+// of its own process group, and a signal goes to the whole group, so stopping
+// the command stops all of them rather than only the wrapper.
+const PROCESS_GROUPS = process.platform !== "win32";
+
+function signalCommand(child: ChildProcess, signal: NodeJS.Signals): void {
+  if (PROCESS_GROUPS && child.pid !== undefined) {
+    try {
+      process.kill(-child.pid, signal);
+      return;
+    } catch {
+      // The group has gone (ESRCH) or can't be signalled; signal the child.
+    }
+  }
+  child.kill(signal);
+}
+
+// How long a stopped command has to exit after SIGTERM before SIGKILL.
+export const FORCE_KILL_DELAY_MS = 1000;
+
+export interface CommandStopper {
+  // SIGTERM to the command and everything it started, then SIGKILL.
+  stop(): void;
+}
+
+// terraform show ignores SIGTERM, but a wrapper exits on it, and the tool it
+// started then outlives it in the wrapper's process group. So once a stop has
+// been asked for, the group gets SIGKILL when the command itself exits, or
+// after FORCE_KILL_DELAY_MS if it hasn't. A stop asked for after the command
+// has exited, while something it started still holds its output open, kills
+// the group at once. A group's ID isn't reused while any process is left in
+// it, and the command has only just exited or its output is still held, so
+// the signal can't reach anything else. Once the output has closed, a stop
+// does nothing.
+export function commandStopper(child: ChildProcess): CommandStopper {
+  let stopping = false;
+  let exited = false;
+  let closed = false;
+  let timer: NodeJS.Timeout | undefined;
+  const forceKill = (): void => {
+    if (timer !== undefined) clearTimeout(timer);
+    timer = undefined;
+    signalCommand(child, "SIGKILL");
+  };
+  child.once("exit", () => {
+    exited = true;
+    if (!stopping) return;
+    if (PROCESS_GROUPS) forceKill();
+    else if (timer !== undefined) clearTimeout(timer);
+  });
+  child.once("close", () => {
+    closed = true;
+    if (timer !== undefined) clearTimeout(timer);
+  });
+  return {
+    stop(): void {
+      if (stopping || closed) return;
+      stopping = true;
+      if (exited) {
+        if (PROCESS_GROUPS) forceKill();
+        return;
+      }
+      signalCommand(child, "SIGTERM");
+      timer = setTimeout(forceKill, FORCE_KILL_DELAY_MS);
+      timer.unref();
+    },
+  };
+}
+
+function cancelled(): SafeError {
+  return new SafeError(
+    "action_cancelled",
+    "Terraform evidence capture was cancelled.",
+  );
+}
+
 export async function runBoundedCommand(
   executable: string,
   args: readonly string[],
   options: CommandOptions,
 ): Promise<CommandResult> {
+  const name = options.name ?? path.parse(executable).name;
   const stdoutLimit = options.stdoutLimit ?? LIMITS.commandOutputBytes;
   const stderrLimit = options.stderrLimit ?? LIMITS.stderrBytes;
+  if (options.signal?.aborted === true) throw cancelled();
   const child = spawn(executable, [...args], {
     cwd: options.cwd,
-    env: commandEnvironment(),
+    env: options.env ?? commandEnvironment(),
     shell: false,
     windowsHide: true,
+    detached: PROCESS_GROUPS,
     stdio: ["ignore", "pipe", "pipe"],
   });
 
@@ -86,24 +244,34 @@ export async function runBoundedCommand(
     let stderrTruncated = false;
     let settled = false;
     let timedOut = false;
-    let forceKillTimer: NodeJS.Timeout | undefined;
+    const stopper = commandStopper(child);
     const terminate = (): void => {
-      child.kill("SIGTERM");
-      forceKillTimer ??= setTimeout(() => child.kill("SIGKILL"), 1000);
-      forceKillTimer.unref();
+      stopper.stop();
     };
     const timer = setTimeout(() => {
       timedOut = true;
       terminate();
     }, options.timeoutMs ?? LIMITS.commandTimeoutMs);
     timer.unref();
+    const onAbort = (): void => {
+      terminate();
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(cancelled());
+    };
+    options.signal?.addEventListener("abort", onAbort, { once: true });
+    const finish = (): void => {
+      clearTimeout(timer);
+      options.signal?.removeEventListener("abort", onAbort);
+    };
 
     child.stdout.on("data", (value: Buffer | string) => {
       const chunk = Buffer.isBuffer(value) ? value : Buffer.from(value);
       if (stdout.length + chunk.length > stdoutLimit) {
         if (!settled) {
           settled = true;
-          clearTimeout(timer);
+          finish();
           terminate();
           reject(
             new SafeError(
@@ -129,25 +297,23 @@ export async function runBoundedCommand(
     child.once("error", () => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
-      if (forceKillTimer !== undefined) clearTimeout(forceKillTimer);
+      finish();
       reject(
         new SafeError(
-          `${executable}_unavailable`,
-          `The required ${executable} executable is unavailable.`,
+          `${name}_unavailable`,
+          `The required ${name} executable is unavailable.`,
         ),
       );
     });
     child.once("close", (exitCode) => {
-      if (forceKillTimer !== undefined) clearTimeout(forceKillTimer);
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      finish();
       if (timedOut) {
         reject(
           new SafeError(
             "command_timeout",
-            `The required ${executable} command exceeded its deadline.`,
+            `The required ${name} command exceeded its deadline.`,
           ),
         );
         return;
@@ -176,27 +342,35 @@ export interface ShowProcess {
 
 export type ShowSpawner = (args: readonly string[], cwd: string) => ShowProcess;
 
+function toolUnavailable(tool: TerraformTool): SafeError {
+  // Chamber's diagnostic codes name Terraform for either tool.
+  return new SafeError(
+    "terraform_unavailable",
+    `${TOOL_NAMES[tool]} is required in PATH but could not be started.`,
+  );
+}
+
 export function spawnToolShow(
-  tool: TerraformTool,
+  tool: ResolvedTool,
   args: readonly string[],
   cwd: string,
+  env: NodeJS.ProcessEnv = commandEnvironment(),
 ): ShowProcess {
-  const child = spawn(tool, [...args], {
+  // The Action never starts a tool by name, which would search PATH again,
+  // relative entries included.
+  if (tool.path === undefined) throw toolUnavailable(tool.tool);
+  const child = spawn(tool.path, [...args], {
     cwd,
-    env: commandEnvironment(),
+    env,
     shell: false,
     windowsHide: true,
+    detached: PROCESS_GROUPS,
     stdio: ["ignore", "pipe", "pipe"],
   });
+  const stopper = commandStopper(child);
   const completion = new Promise<ShowCompletion>((resolve, reject) => {
     child.once("error", () => {
-      // Chamber's diagnostic codes name Terraform for either tool.
-      reject(
-        new SafeError(
-          "terraform_unavailable",
-          `${TOOL_NAMES[tool]} is required in PATH but could not be started.`,
-        ),
-      );
+      reject(toolUnavailable(tool.tool));
     });
     child.once("close", (exitCode, signal) => {
       resolve({ exitCode: exitCode ?? -1, signal });
@@ -206,8 +380,11 @@ export function spawnToolShow(
     stdout: child.stdout,
     stderr: child.stderr,
     completion,
+    // SIGTERM stops the tool and its process group, SIGKILL included; the
+    // capture's own SIGKILL is for a tool that hasn't exited by then.
     kill: (signal = "SIGTERM") => {
-      child.kill(signal);
+      if (signal === "SIGTERM") stopper.stop();
+      else signalCommand(child, signal);
     },
   };
 }

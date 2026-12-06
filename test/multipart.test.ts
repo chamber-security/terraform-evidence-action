@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { Writable } from "node:stream";
 import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { createGzip } from "node:zlib";
 
 import { SafeError } from "../src/errors";
 import { MultipartWriter, writeWithBackpressure } from "../src/multipart";
@@ -64,5 +66,52 @@ void test("enforces start/evidence/completion ordering", async () => {
   assert.match(
     Buffer.concat(chunks).toString("utf8"),
     /name="start"[\s\S]*name="evidence"[\s\S]*name="completion"/u,
+  );
+});
+
+async function settles(promise: Promise<void>): Promise<unknown> {
+  return await Promise.race([
+    promise.then(
+      () => "written",
+      (error: unknown) => error,
+    ),
+    delay(1000).then(() => "still waiting"),
+  ]);
+}
+
+void test("fails at once on a stream already destroyed, which never drains", async () => {
+  const gzip = createGzip();
+  gzip.destroy();
+  await delay(0);
+  const outcome = await settles(
+    writeWithBackpressure(
+      gzip,
+      Buffer.alloc(64 * 1024),
+      new AbortController().signal,
+    ),
+  );
+  assert.ok(
+    outcome instanceof SafeError && outcome.code === "transport_write_failed",
+    String(outcome),
+  );
+});
+
+void test("fails at once on a stream already ended", async () => {
+  const destination = new Writable({
+    write(_chunk, _encoding, callback) {
+      callback();
+    },
+  });
+  destination.end();
+  const outcome = await settles(
+    writeWithBackpressure(
+      destination,
+      Buffer.alloc(16),
+      new AbortController().signal,
+    ),
+  );
+  assert.ok(
+    outcome instanceof SafeError && outcome.code === "transport_write_failed",
+    String(outcome),
   );
 });

@@ -7,6 +7,8 @@ import { pathToFileURL } from "node:url";
 
 import {
   commandEnvironment,
+  FORCE_KILL_DELAY_MS,
+  gitEnvironment,
   runBoundedCommand,
   spawnToolShow,
 } from "../src/command";
@@ -101,7 +103,11 @@ void test(
         process.env[name] = file;
       }
 
-      const show = spawnToolShow("terraform", ["show", "-json"], dir);
+      const show = spawnToolShow(
+        { tool: "terraform", path: terraform },
+        ["show", "-json"],
+        dir,
+      );
       const chunks: Buffer[] = [];
       show.stdout.on("data", (chunk: Buffer) => chunks.push(chunk));
       show.stderr.resume();
@@ -110,7 +116,7 @@ void test(
       assert.equal(Buffer.concat(chunks).toString("utf8"), state);
 
       const workspace = await runBoundedCommand(
-        "terraform",
+        terraform,
         ["workspace", "show"],
         {
           cwd: dir,
@@ -171,19 +177,356 @@ void test("does not retain or return stderr contents", async () => {
   assert.equal(JSON.stringify(result).includes(canary), false);
 });
 
+void test("never starts a tool by name", () => {
+  assert.throws(
+    () => spawnToolShow({ tool: "tofu" }, ["show", "-json"], process.cwd()),
+    (error: unknown) =>
+      error instanceof SafeError &&
+      error.code === "terraform_unavailable" &&
+      error.message.startsWith("OpenTofu is required in PATH"),
+  );
+});
+
 void test("names the tool it couldn't start", async () => {
-  const saved = process.env.PATH;
-  process.env.PATH = "";
-  try {
-    const show = spawnToolShow("tofu", ["show", "-json"], process.cwd());
-    await assert.rejects(
-      show.completion,
-      (error: unknown) =>
-        error instanceof SafeError &&
-        error.code === "terraform_unavailable" &&
-        error.message.startsWith("OpenTofu is required in PATH"),
-    );
-  } finally {
-    process.env.PATH = saved;
+  const show = spawnToolShow(
+    { tool: "tofu", path: path.join(tmpdir(), "no-such-dir", "tofu") },
+    ["show", "-json"],
+    process.cwd(),
+  );
+  await assert.rejects(
+    show.completion,
+    (error: unknown) =>
+      error instanceof SafeError &&
+      error.code === "terraform_unavailable" &&
+      error.message.startsWith("OpenTofu is required in PATH"),
+  );
+});
+
+void test("names a missing command in its diagnostic code", async () => {
+  await assert.rejects(
+    runBoundedCommand(path.join(tmpdir(), "no-such-dir", "git"), ["status"], {
+      cwd: process.cwd(),
+    }),
+    (error: unknown) =>
+      error instanceof SafeError && error.code === "git_unavailable",
+  );
+  await assert.rejects(
+    runBoundedCommand(path.join(tmpdir(), "no-such-dir", "terraform-1.9"), [], {
+      cwd: process.cwd(),
+      name: "terraform",
+    }),
+    (error: unknown) =>
+      error instanceof SafeError && error.code === "terraform_unavailable",
+  );
+});
+
+void test("keeps Terraform's debug logs off for every command", () => {
+  const env = commandEnvironment({
+    PATH: "/usr/bin",
+    TF_LOG: "TRACE",
+    TF_LOG_PATH: "/tmp/terraform.log",
+    TF_LOG_CORE: "TRACE",
+    TF_LOG_PROVIDER: "TRACE",
+    TF_LOG_SDK_PROTO_DATA_DIR: "/tmp/proto",
+    TF_VAR_region: "eu-west-2",
+  });
+  for (const name of [
+    "TF_LOG",
+    "TF_LOG_PATH",
+    "TF_LOG_CORE",
+    "TF_LOG_PROVIDER",
+    "TF_LOG_SDK_PROTO_DATA_DIR",
+  ]) {
+    assert.equal(name in env, false, name);
   }
+  assert.equal(env.TF_VAR_region, "eu-west-2");
+});
+
+void test("matches variable names without regard to case on Windows", () => {
+  const parent = {
+    Path: "C:\\Windows",
+    Github_Output: "C:\\runner\\set_output",
+    actions_runtime_token: "runtime-token",
+    Tf_Log: "TRACE",
+  };
+  const windows = commandEnvironment(parent, "win32");
+  assert.equal("Github_Output" in windows, false);
+  assert.equal(windows.GITHUB_OUTPUT, devNull);
+  assert.equal("actions_runtime_token" in windows, false);
+  assert.equal("Tf_Log" in windows, false);
+  assert.equal(windows.Path, "C:\\Windows");
+  // Elsewhere the names are different variables.
+  const linux = commandEnvironment(parent, "linux");
+  assert.equal(linux.Github_Output, "C:\\runner\\set_output");
+  assert.equal(linux.Tf_Log, "TRACE");
+});
+
+void test("gives git only what it needs to read the repository", () => {
+  const env = gitEnvironment({
+    PATH: "/usr/bin",
+    HOME: "/home/runner",
+    USER: "runner",
+    XDG_CONFIG_HOME: "/home/runner/.config",
+    GIT_CONFIG_GLOBAL: "/tmp/gitconfig",
+    ACTIONS_ID_TOKEN_REQUEST_TOKEN: "oidc-request-token",
+    ACTIONS_ID_TOKEN_REQUEST_URL: "https://token.example/",
+    AWS_SECRET_ACCESS_KEY: "aws-secret",
+    GOOGLE_APPLICATION_CREDENTIALS: "/tmp/key.json",
+    ARM_CLIENT_SECRET: "azure-secret",
+    TF_VAR_password: "terraform-secret",
+    GITHUB_TOKEN: "github-token",
+  });
+  assert.deepEqual(env, {
+    PATH: "/usr/bin",
+    HOME: "/home/runner",
+    USER: "runner",
+    XDG_CONFIG_HOME: "/home/runner/.config",
+    GIT_CONFIG_GLOBAL: "/tmp/gitconfig",
+  });
+  assert.deepEqual(
+    gitEnvironment(
+      {
+        Path: "C:\\Windows",
+        SystemRoot: "C:\\Windows",
+        ComSpec: "C:\\Windows\\cmd.exe",
+        USERPROFILE: "C:\\Users\\runner",
+        AWS_SECRET_ACCESS_KEY: "aws-secret",
+      },
+      "win32",
+    ),
+    {
+      Path: "C:\\Windows",
+      SystemRoot: "C:\\Windows",
+      ComSpec: "C:\\Windows\\cmd.exe",
+      USERPROFILE: "C:\\Users\\runner",
+    },
+  );
+});
+
+void test("stops a cancelled command at once", async () => {
+  const controller = new AbortController();
+  const started = Date.now();
+  const pending = runBoundedCommand(
+    process.execPath,
+    ["-e", "setInterval(() => {}, 1000)"],
+    { cwd: process.cwd(), signal: controller.signal },
+  );
+  setTimeout(() => {
+    controller.abort();
+  }, 50);
+  await assert.rejects(
+    pending,
+    (error: unknown) =>
+      error instanceof SafeError && error.code === "action_cancelled",
+  );
+  assert.ok(Date.now() - started < 5000);
+  controller.abort();
+  await assert.rejects(
+    runBoundedCommand(process.execPath, ["-e", ""], {
+      cwd: process.cwd(),
+      signal: controller.signal,
+    }),
+    (error: unknown) =>
+      error instanceof SafeError && error.code === "action_cancelled",
+  );
+});
+
+// A wrapper that starts the real tool as its own child and waits for it, as
+// setup-terraform's and setup-opentofu's do. The wrapper exits on SIGTERM.
+// With ignoreTerm the tool ignores it, as terraform show does, and its output
+// goes to the wrapper rather than the Action, so the Action's pipes close as
+// soon as the wrapper exits. With detach the wrapper exits at once, leaving
+// the tool holding the Action's output.
+async function wrapperScript(
+  t: test.TestContext,
+  mode: "plain" | "ignoreTerm" | "detach" = "plain",
+): Promise<{
+  script: string;
+  pidFile: string;
+}> {
+  const dir = await mkdtemp(path.join(tmpdir(), "evidence-group-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const pidFile = path.join(dir, "child.pid");
+  const script = path.join(dir, "terraform");
+  const tool =
+    mode === "ignoreTerm"
+      ? "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000)"
+      : "setInterval(() => {}, 1000)";
+  const redirect = mode === "ignoreTerm" ? " > /dev/null 2>&1" : "";
+  const finish = mode === "detach" ? "exit 0" : "wait";
+  await writeFile(
+    script,
+    `#!/bin/sh\n${JSON.stringify(process.execPath)} -e "${tool}"${redirect} &\necho $! > ${JSON.stringify(pidFile)}\n${finish}\n`,
+  );
+  await chmod(script, 0o755);
+  return { script, pidFile };
+}
+
+async function processGone(pidFile: string, withinMs = 3000): Promise<boolean> {
+  const pid = Number((await readFile(pidFile, "utf8")).trim());
+  for (let attempt = 0; attempt < withinMs / 20; attempt += 1) {
+    try {
+      process.kill(pid, 0);
+    } catch {
+      return true;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  return false;
+}
+
+async function waitForFile(file: string): Promise<void> {
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    try {
+      if ((await readFile(file, "utf8")).trim() !== "") return;
+    } catch {
+      // not yet written
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  throw new Error(`${file} was never written`);
+}
+
+const POSIX_ONLY = {
+  skip: process.platform === "win32" && "process groups are POSIX",
+};
+
+void test(
+  "stopping a command that timed out stops the tool its wrapper started",
+  POSIX_ONLY,
+  async (t) => {
+    const { script, pidFile } = await wrapperScript(t);
+    await assert.rejects(
+      runBoundedCommand(script, ["workspace", "show"], {
+        cwd: process.cwd(),
+        timeoutMs: 300,
+      }),
+      (error: unknown) =>
+        error instanceof SafeError && error.code === "command_timeout",
+    );
+    assert.equal(await processGone(pidFile), true);
+  },
+);
+
+void test(
+  "killing show stops the tool its wrapper started",
+  POSIX_ONLY,
+  async (t) => {
+    const { script, pidFile } = await wrapperScript(t);
+    const show = spawnToolShow(
+      { tool: "terraform", path: script },
+      ["show", "-json"],
+      process.cwd(),
+    );
+    show.stdout.resume();
+    show.stderr.resume();
+    await waitForFile(pidFile);
+    show.kill("SIGTERM");
+    const completion = await show.completion;
+    assert.equal(completion.exitCode === 0, false);
+    assert.equal(await processGone(pidFile), true);
+  },
+);
+
+// Well inside FORCE_KILL_DELAY_MS, so only the kill on the wrapper's exit,
+// not the delayed SIGKILL, can stop the tool in time.
+const PROMPTLY_MS = FORCE_KILL_DELAY_MS / 2;
+
+void test(
+  "stopping show kills a tool that ignores SIGTERM as soon as its wrapper exits",
+  POSIX_ONLY,
+  async (t) => {
+    const { script, pidFile } = await wrapperScript(t, "ignoreTerm");
+    const show = spawnToolShow(
+      { tool: "terraform", path: script },
+      ["show", "-json"],
+      process.cwd(),
+    );
+    show.stdout.resume();
+    show.stderr.resume();
+    await waitForFile(pidFile);
+    // Give the tool time to install its handler before the signal.
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    show.kill("SIGTERM");
+    await show.completion;
+    assert.equal(await processGone(pidFile, PROMPTLY_MS), true);
+  },
+);
+
+void test(
+  "a timed-out command whose tool ignores SIGTERM stops with its wrapper",
+  POSIX_ONLY,
+  async (t) => {
+    const { script, pidFile } = await wrapperScript(t, "ignoreTerm");
+    await assert.rejects(
+      runBoundedCommand(script, ["workspace", "show"], {
+        cwd: process.cwd(),
+        timeoutMs: 400,
+      }),
+      (error: unknown) =>
+        error instanceof SafeError && error.code === "command_timeout",
+    );
+    assert.equal(await processGone(pidFile, PROMPTLY_MS), true);
+  },
+);
+
+void test(
+  "a command whose wrapper has exited but whose tool holds its output still times out",
+  POSIX_ONLY,
+  async (t) => {
+    const { script, pidFile } = await wrapperScript(t, "detach");
+    const started = Date.now();
+    await assert.rejects(
+      runBoundedCommand(script, ["workspace", "show"], {
+        cwd: process.cwd(),
+        timeoutMs: 300,
+      }),
+      (error: unknown) =>
+        error instanceof SafeError && error.code === "command_timeout",
+    );
+    assert.ok(Date.now() - started < 300 + PROMPTLY_MS);
+    assert.equal(await processGone(pidFile, PROMPTLY_MS), true);
+  },
+);
+
+void test(
+  "a command that ignores SIGTERM gets SIGKILL after the grace period",
+  POSIX_ONLY,
+  async () => {
+    const started = Date.now();
+    await assert.rejects(
+      runBoundedCommand(
+        process.execPath,
+        ["-e", "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000)"],
+        { cwd: process.cwd(), timeoutMs: 300 },
+      ),
+      (error: unknown) =>
+        error instanceof SafeError && error.code === "command_timeout",
+    );
+    assert.ok(Date.now() - started >= 300 + FORCE_KILL_DELAY_MS - 50);
+  },
+);
+
+void test("commands get only the absolute PATH entries, and no PATH without one", () => {
+  assert.equal(
+    "PATH" in commandEnvironment({ PATH: ".:bin:" }, "linux"),
+    false,
+  );
+  assert.equal("PATH" in gitEnvironment({ PATH: "" }, "linux"), false);
+  assert.equal(
+    commandEnvironment({ PATH: ":/usr/bin:.:bin::/opt/tool/bin:" }, "linux")
+      .PATH,
+    "/usr/bin:/opt/tool/bin",
+  );
+  assert.equal(
+    gitEnvironment({ PATH: "/usr/bin:./node_modules/.bin" }, "linux").PATH,
+    "/usr/bin",
+  );
+  assert.equal(
+    commandEnvironment(
+      { Path: String.raw`"C:\Program Files\Terraform";.;C:\Windows` },
+      "win32",
+    ).Path,
+    String.raw`C:\Program Files\Terraform;C:\Windows`,
+  );
 });
