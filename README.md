@@ -173,23 +173,23 @@ comment-triggered or merge queue runs, never count for a pull request.
 ## Trusted runs
 
 `terraform plan` runs code from the repository, so a pull request's author can shape
-any plan their own run submits. Chamber therefore trusts a run's evidence only when
-the Source names the run's GitHub environment, and optionally its reusable workflow,
-under **Trusted evidence** on the Source's **Evidence** tab. Evidence from any other
-run can only make a pull request's check stricter: a value only the plan knows stays
-unknown, a planned delete doesn't remove a declared grant, and state can't withdraw a
-production declaration.
+any plan their own run submits. Chamber therefore trusts a run's evidence only when a
+Platform Admin has named the run's GitHub environment, and optionally its reusable
+workflow, for that kind of evidence. Evidence from any other run can only make a pull
+request's check stricter.
 
-GitHub issues a job in an environment its OIDC token only after the environment's
-protection rules pass, and that is what Chamber trusts. Protect the environment with
-a person's approval of each run: add required reviewers, turn on **Prevent
-self-review** and turn off **Allow administrators to bypass configured protection
-rules**. Approving a run lets that pull request's workflow and Terraform send trusted
-evidence, so approve only runs of pull requests you've reviewed. **Prevent
-self-review** only stops whoever started a run approving it, so a pull request's
-author can still approve a re-run someone else started. Deployment branch limits
-don't protect a job that plans a pull request; use them only for a job that runs after
-merge, such as one that sends state. Then run the job in it:
+Chamber trusts the two kinds separately:
+
+- **Plan runs** send `evidence: plan`. Run them in an environment that a person has to
+  approve.
+- **State / apply runs** send `evidence: state`. Run them in the environment your apply
+  uses.
+
+A plan rule never trusts state, and a state rule never trusts plans. If one environment
+runs both, name it for both. A Source has a rule for each kind, and a state binding can
+have its own, which replaces the Source's for that kind.
+
+Set `environment` on each job that sends evidence:
 
 ```yaml
 jobs:
@@ -200,9 +200,13 @@ jobs:
       id-token: write
 ```
 
-A reusable workflow alone is never trusted, since the pull request decides what calls
-it and with which inputs. The environment must match exactly, apart from letter case,
-and only evidence Chamber receives after the Source's setting last changed is trusted.
+Chamber's docs say how to protect each environment and set the rules:
+
+- [Trust a workflow's runs](https://chambersecurity.io/docs/setup/terraform-state/#trust-a-workflows-runs)
+- [Trust each environment's runs](https://chambersecurity.io/docs/setup/terraform-state/#trust-each-environments-runs)
+
+The environment must match exactly, except for letter case. A reusable workflow alone is
+never trusted, since the pull request decides what calls it and with which inputs.
 
 ## Inputs and outputs
 
